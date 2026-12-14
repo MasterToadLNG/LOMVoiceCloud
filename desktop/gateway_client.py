@@ -1,0 +1,46 @@
+# -*- coding: utf-8 -*-
+"""Minimal authenticated gateway client used by the desktop UI."""
+import requests
+
+
+class InviteCodeError(RuntimeError):
+    pass
+
+
+def verify_connection(base, invite_code, client_id, verify=True):
+    health = requests.get(base + '/health', timeout=8, verify=verify)
+    health.raise_for_status()
+    service = health.json()
+    token_resp = requests.post(
+        base + '/test/auth/exchange',
+        json={
+            'invite_code': invite_code,
+            'user_name': client_id,
+            'client_id': client_id,
+        },
+        timeout=10, verify=verify)
+    if token_resp.status_code in (401, 403):
+        detail = ''
+        try:
+            detail = token_resp.json().get('detail') or ''
+        except Exception:
+            pass
+        raise InviteCodeError(detail or '服务端拒绝兑换测试 token')
+    token_resp.raise_for_status()
+    token_payload = token_resp.json()
+    headers = {
+        'Authorization': 'Bearer ' + token_payload['access_token']}
+    detailed_health = requests.get(
+        base + '/test/health', headers=headers,
+        timeout=10, verify=verify)
+    detailed_health.raise_for_status()
+    service.update(detailed_health.json())
+    manifest = requests.get(
+        base + '/test/manifest', headers=headers,
+        timeout=30, verify=verify)
+    manifest.raise_for_status()
+    usage = requests.get(
+        base + '/test/usage', headers=headers,
+        timeout=10, verify=verify)
+    usage.raise_for_status()
+    return service, token_payload, manifest.json(), usage.json()

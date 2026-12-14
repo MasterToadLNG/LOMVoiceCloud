@@ -1,0 +1,43 @@
+# Local secrets and credentials
+config.json
+user_voice_credentials.json
+*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+!.env.example
+
+# Runtime and game-derived data
+data/
+gateway_data/
+exports/
+
+# Vendored runtimes
+vendor/Python310/
+vendor/venv_breeze/
+vendor/LoM-wiki/
+vendor/*
+!vendor/bepinex/
+!vendor/bepinex/**
+
+# Build, release and generated media
+dist/
+backup/
+installer/build/
+plugin/bin/
+*.wav
+*.mp3
+*.mp4
+
+# Python and tooling caches
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+
+# Temporary files
+*.tmp
+*.part
+nul*

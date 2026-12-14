@@ -1,0 +1,1632 @@
+# -*- coding: utf-8 -*-
+"""Lightweight Tkinter test UI for the cloud voice gateway."""
+from datetime import datetime
+import os
+from pathlib import Path
+import queue
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+from urllib.parse import urlparse
+import webbrowser
+
+import requests
+
+
+ROOT = Path(__file__).resolve().parent.parent
+ENGINE = ROOT / 'engine'
+if str(ENGINE) not in sys.path:
+    sys.path.insert(0, str(ENGINE))
+
+import runtime_paths
+import privacy
+import app_log
+from gateway_client import InviteCodeError, verify_connection
+import user_voice
+import user_credit_meter
+import plugin_install
+import bepinex_install
+import diagnostics
+import single_instance
+import updater
+import audio_player
+import project_info as project_info_content
+
+
+def format_invite_validity(expires_at, now=None):
+    try:
+        expires_at = int(expires_at or 0)
+    except (TypeError, ValueError):
+        expires_at = 0
+    if not expires_at:
+        return '邀请码有效期：永久'
+    current = time.time() if now is None else float(now)
+    remaining = max(0, expires_at - current)
+    if remaining >= 86400:
+        remaining_text = '剩余%d天%d小时' % (
+            int(remaining // 86400), int((remaining % 86400) // 3600))
+    elif remaining >= 3600:
+        remaining_text = '剩余%d小时%d分' % (
+            int(remaining // 3600), int((remaining % 3600) // 60))
+    elif remaining >= 60:
+        remaining_text = '剩余%d分' % int(remaining // 60)
+    else:
+        remaining_text = '剩余不足1分钟'
+    expire_text = datetime.fromtimestamp(expires_at).strftime(
+        '%Y-%m-%d %H:%M')
+    return '邀请码有效期：至 %s（%s）' % (expire_text, remaining_text)
+
+
+def format_user_credit_status(status):
+    status = status or {}
+    if not status:
+        return '个人音色积分：未启用'
+    prefix = (
+        '个人音色积分（上次会话）：'
+        if status.get('finished') else '个人音色积分：')
+    return prefix + user_credit_meter.format_snapshot(status)
+
+
+def version_tuple(value):
+    parts = []
+    for part in str(value or '').replace('-', '.').split('.'):
+        digits = ''.join(char for char in part if char.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+USER_LOG_MARKERS = (
+    '▶ 当前台词：',
+    '[预读生成]',
+)
+USER_LOG_ERROR_MARKERS = (
+    '[未匹配]',
+    '[启动失败]',
+    '[预读入库失败]',
+    '[缓存播放失败]',
+    '[音色重试失败]',
+    '[警告]',
+    '失败',
+    '错误',
+    '异常',
+    '未加载插件',
+    '[UI] 配音进程已退出',
+    'Traceback (most recent call last)',
+)
+
+
+def user_visible_log(text):
+    """Return concise user-facing runtime output, or ``None`` to hide it."""
+    value = str(text or '').rstrip()
+    stripped = value.lstrip()
+    if not stripped:
+        return None
+    for marker in USER_LOG_MARKERS:
+        position = stripped.find(marker)
+        if position >= 0:
+            return stripped[position:]
+    if any(marker in stripped for marker in USER_LOG_ERROR_MARKERS):
+        return stripped
+    return None
+
+
+def build_voice_command(python_executable, live_tts_path, output_device):
+    command = [
+        str(python_executable), '-u', str(live_tts_path),
+        '--no-color',
+        '--output-device', str(output_device or ''),
+        '--prefetch-branches', '1',
+        '--prefetch-branch-lines', '1',
+        '--prefetch-branch-tail-lines', '4',
+        '--prefetch-branch-budget', '30',
+    ]
+    return command
+
+
+class VoiceApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title('活侠传云端配音')
+        self.root.geometry('900x700')
+        self.root.minsize(760, 620)
+
+        config = runtime_paths.load_config()
+        product_mode = runtime_paths.product_mode()
+        self.product_mode = product_mode
+        configured_gateway = runtime_paths.configured_gateway_url()
+        if product_mode:
+            gateway_url = (
+                os.environ.get('HUOXIA_GATEWAY_URL')
+                or configured_gateway)
+        else:
+            gateway_url = (
+                os.environ.get('HUOXIA_GATEWAY_URL')
+                or config.get('gateway_url')
+                or 'http://127.0.0.1:18000')
+        gateway_url = gateway_url.strip().rstrip('/')
+        self.gateway_url = gateway_url
+        self.gateway_var = tk.StringVar(
+            value=gateway_url)
+        self.invite_var = tk.StringVar(
+            value=config.get('gateway_invite_code') or '')
+        self.game_var = tk.StringVar(value=config.get('game_path') or '')
+        self.configured_output_device = str(
+            config.get('output_device') or '').strip()
+        self.output_device_var = tk.StringVar(value='自动（系统默认）')
+        self.output_device_status_var = tk.StringVar(
+            value='播放设备：自动（系统默认）')
+        self.testing_output_device = False
+        self.volume_var = tk.DoubleVar(
+            value=runtime_paths.playback_volume_percent())
+        self.volume_text_var = tk.StringVar(
+            value='整体配音音量：%d%%'
+            % runtime_paths.playback_volume_percent())
+        self._volume_save_after = None
+        self.runtime_var = tk.StringVar(value='运行组件：请选择游戏目录')
+        self.status_var = tk.StringVar(value='未连接')
+        self.usage_var = tk.StringVar(value='邀请码积分：未验证')
+        self.validity_var = tk.StringVar(value='邀请码有效期：未验证')
+        self.product_version = str(
+            runtime_paths.product_info().get('product_version') or 'dev')
+        self.update_var = tk.StringVar(
+            value='客户端版本：%s' % self.product_version)
+        self.available_release = {}
+        self.update_token = ''
+        self.update_version = ''
+        self.updating = False
+        self.use_user_voice_var = tk.BooleanVar(
+            value=bool(config.get('use_user_voice')))
+        self.user_key_var = tk.StringVar(value='')
+        self.user_voice_status_var = tk.StringVar(
+            value='个人音色库：未扫描')
+        self.user_credit_var = tk.StringVar(
+            value=format_user_credit_status({}))
+        self.project_info_cache_path = runtime_paths.runtime_file(
+            'project_info_cache.json')
+        self.project_info_source = (
+            '本地缓存'
+            if self.project_info_cache_path.is_file()
+            else '内置默认')
+        self.project_info_payload = (
+            project_info_content.load_cached_project_info(
+                self.project_info_cache_path))
+        self.project_info_status_var = tk.StringVar(
+            value='项目说明：%s' % self.project_info_source)
+        self.client_id = runtime_paths.ensure_client_id()
+        self.gateway_verify = runtime_paths.gateway_verify()
+        self.process = None
+        self.tunnel_process = None
+        self.restart_voice_after_exit = False
+        self.validating = False
+        self.exporting_diagnostics = False
+        self.log_queue = queue.Queue()
+
+        self._build()
+        self._refresh_runtime_status()
+        self.root.after(100, self._poll_log)
+        self.root.after(300, self._ensure_tunnel)
+        self.root.protocol('WM_DELETE_WINDOW', self._close)
+        self._refresh_status()
+
+    def _build(self):
+        outer = ttk.Frame(self.root, padding=12)
+        outer.pack(fill='both', expand=True)
+
+        title = ttk.Label(
+            outer, text='活侠传云端配音测试版',
+            font=('Microsoft YaHei UI', 16, 'bold'))
+        title.pack(anchor='w')
+        ttk.Label(
+            outer, text='用户只需要填写游戏目录和网关邀请码。',
+            foreground='#555').pack(anchor='w', pady=(2, 12))
+
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill='both', expand=True)
+        connection_page = ttk.Frame(self.notebook, padding=8)
+        user_voice_page = ttk.Frame(self.notebook, padding=8)
+        log_page = ttk.Frame(self.notebook, padding=8)
+        about_page = ttk.Frame(self.notebook, padding=14)
+
+        form = ttk.LabelFrame(connection_page, text='接入配置', padding=10)
+        form.pack(fill='x')
+        form.columnconfigure(1, weight=1)
+
+        form_row = 0
+        if not self.product_mode:
+            ttk.Label(form, text='服务地址').grid(
+                row=form_row, column=0, sticky='w',
+                padx=(0, 8), pady=4)
+            gateway_row = ttk.Frame(form)
+            gateway_row.grid(
+                row=form_row, column=1, sticky='ew', pady=4)
+            ttk.Label(
+                gateway_row,
+                text=privacy.gateway_display(
+                    self.gateway_var.get(), self.product_mode),
+                foreground='#444').pack(anchor='w')
+            ttk.Label(
+                gateway_row, text='开发者联调地址，仅源码模式显示',
+                foreground='#777').pack(anchor='w')
+            form_row += 1
+
+        ttk.Label(form, text='邀请码').grid(
+            row=form_row, column=0, sticky='w', padx=(0, 8), pady=4)
+        ttk.Entry(form, textvariable=self.invite_var, show='*').grid(
+            row=form_row, column=1, sticky='ew', pady=4)
+        form_row += 1
+
+        ttk.Label(form, text='游戏目录').grid(
+            row=form_row, column=0, sticky='w', padx=(0, 8), pady=4)
+        game_row = ttk.Frame(form)
+        game_row.grid(row=form_row, column=1, sticky='ew', pady=4)
+        game_row.columnconfigure(0, weight=1)
+        ttk.Entry(game_row, textvariable=self.game_var).grid(
+            row=0, column=0, sticky='ew')
+        ttk.Button(game_row, text='选择', command=self._choose_game).grid(
+            row=0, column=1, padx=(6, 0))
+        form_row += 1
+
+        ttk.Label(form, text='运行组件').grid(
+            row=form_row, column=0, sticky='w', padx=(0, 8), pady=4)
+        runtime_row = ttk.Frame(form)
+        runtime_row.grid(row=form_row, column=1, sticky='ew', pady=4)
+        runtime_row.columnconfigure(0, weight=1)
+        ttk.Label(
+            runtime_row, textvariable=self.runtime_var,
+            foreground='#555').grid(row=0, column=0, sticky='w')
+        self.runtime_button = ttk.Button(
+            runtime_row, text='安装运行组件',
+            command=self._install_runtime_component)
+        self.runtime_button.grid(row=0, column=1, padx=(8, 0))
+        form_row += 1
+
+        ttk.Label(form, text='播放设备').grid(
+            row=form_row, column=0, sticky='w', padx=(0, 8), pady=4)
+        self.output_device_values = self._output_device_choices()
+        output_row = ttk.Frame(form)
+        output_row.grid(row=form_row, column=1, sticky='ew', pady=4)
+        output_row.columnconfigure(0, weight=1)
+        self.output_device_combo = ttk.Combobox(
+            output_row, textvariable=self.output_device_var,
+            values=self.output_device_values, state='readonly')
+        self.output_device_combo.grid(row=0, column=0, sticky='ew')
+        self.test_output_button = ttk.Button(
+            output_row, text='测试播放设备',
+            command=self._test_output_device)
+        self.test_output_button.grid(row=0, column=1, padx=(6, 0))
+        ttk.Label(
+            output_row, textvariable=self.output_device_status_var,
+            foreground='#777').grid(
+                row=1, column=0, columnspan=2, sticky='w', pady=(4, 0))
+        self._select_initial_output_device()
+        form_row += 1
+
+        buttons = ttk.Frame(form)
+        buttons.grid(
+            row=form_row, column=0, columnspan=2,
+            sticky='w', pady=(8, 0))
+        ttk.Button(buttons, text='测试连接', command=self._test_connection).pack(
+            side='left')
+        ttk.Button(buttons, text='保存配置', command=self._save).pack(
+            side='left', padx=6)
+        if not self.product_mode:
+            ttk.Button(
+                buttons, text='重连服务',
+                command=self._ensure_tunnel).pack(side='left')
+        ttk.Button(buttons, text='启动游戏', command=self._start_game).pack(
+            side='left', padx=6)
+
+        status = ttk.LabelFrame(connection_page, text='运行状态', padding=8)
+        status.pack(fill='x', pady=10)
+        ttk.Label(status, textvariable=self.status_var).pack(anchor='w')
+        ttk.Label(
+            status, textvariable=self.usage_var,
+            foreground='#555').pack(anchor='w', pady=(3, 0))
+        ttk.Label(
+            status, textvariable=self.validity_var,
+            foreground='#555').pack(anchor='w')
+        ttk.Label(
+            status, textvariable=self.update_var,
+            foreground='#555').pack(anchor='w')
+        volume_row = ttk.Frame(status)
+        volume_row.pack(fill='x', pady=(8, 0))
+        ttk.Label(volume_row, text='整体配音音量').pack(side='left')
+        self.volume_scale = ttk.Scale(
+            volume_row, from_=0, to=125, variable=self.volume_var,
+            command=self._on_volume_changed)
+        self.volume_scale.pack(
+            side='left', fill='x', expand=True, padx=(8, 8))
+        ttk.Label(
+            volume_row, textvariable=self.volume_text_var,
+            foreground='#555', width=25).pack(side='left')
+        ttk.Button(
+            volume_row, text='恢复100%',
+            command=self._reset_volume).pack(side='left', padx=(6, 0))
+        controls = ttk.Frame(status)
+        controls.pack(fill='x', pady=(8, 0))
+        self.start_button = ttk.Button(
+            controls, text='启动配音', command=self._start_voice)
+        self.start_button.pack(side='left')
+        self.stop_button = ttk.Button(
+            controls, text='停止配音', command=self._stop_voice,
+            state='disabled')
+        self.stop_button.pack(side='left', padx=6)
+        self.update_button = ttk.Button(
+            controls, text='安装更新', command=self._install_update,
+            state='disabled')
+        self.update_button.pack(side='left', padx=(0, 6))
+        self.diagnostic_button = ttk.Button(
+            controls, text='导出诊断包',
+            command=self._export_diagnostics)
+        self.diagnostic_button.pack(side='right', padx=(6, 0))
+
+        user_voice_frame = ttk.LabelFrame(
+            user_voice_page, text='个人音色库（可选）', padding=10)
+        user_voice_frame.pack(fill='x')
+        ttk.Checkbutton(
+            user_voice_frame,
+            text='优先使用同名个人 Breeze 音色（使用用户积分）',
+            variable=self.use_user_voice_var).pack(anchor='w')
+        key_row = ttk.Frame(user_voice_frame)
+        key_row.pack(fill='x', pady=(5, 0))
+        ttk.Label(key_row, text='Breeze API Key').pack(side='left')
+        ttk.Entry(
+            key_row, textvariable=self.user_key_var, show='*').pack(
+                side='left', fill='x', expand=True, padx=(8, 8))
+        self.scan_user_voice_button = ttk.Button(
+            key_row, text='扫描同名音色',
+            command=self._scan_user_voices)
+        self.scan_user_voice_button.pack(side='right')
+        ttk.Label(
+            user_voice_frame, textvariable=self.user_voice_status_var,
+            foreground='#555').pack(anchor='w', pady=(4, 0))
+        ttk.Label(
+            user_voice_frame, textvariable=self.user_credit_var,
+            foreground='#555').pack(anchor='w', pady=(2, 0))
+
+        log_tools = ttk.Frame(log_page)
+        log_tools.pack(fill='x', pady=(0, 6))
+        ttk.Label(
+            log_tools,
+            text='仅显示当前台词、预读生成和必要错误；完整诊断见 live_tts.log。',
+            foreground='#555').pack(side='left')
+        ttk.Button(
+            log_tools, text='清空当前显示',
+            command=self._clear_log_display).pack(side='right')
+
+        log_frame = ttk.LabelFrame(log_page, text='实时日志', padding=6)
+        log_frame.pack(fill='both', expand=True)
+        self.log = scrolledtext.ScrolledText(
+            log_frame, wrap='word', state='disabled',
+            font=('Consolas', 9), background='#101418', foreground='#d8e0e8')
+        self.log.pack(fill='both', expand=True)
+        self.log.tag_configure(
+            'current', background='#ffd75e', foreground='#101418',
+            font=('Consolas', 9, 'bold'))
+
+        project_tools = ttk.Frame(about_page)
+        project_tools.pack(fill='x', pady=(0, 8))
+        ttk.Label(
+            project_tools, textvariable=self.project_info_status_var,
+            foreground='#555').pack(side='left')
+        ttk.Button(
+            project_tools, text='刷新项目说明',
+            command=self._refresh_project_info).pack(side='right')
+        self.project_info_text = scrolledtext.ScrolledText(
+            about_page, wrap='word', state='disabled',
+            font=('Microsoft YaHei UI', 10),
+            background='#ffffff', foreground='#20242a',
+            relief='flat', padx=10, pady=8)
+        self.project_info_text.pack(fill='both', expand=True)
+        self.project_info_text.tag_configure(
+            'title', font=('Microsoft YaHei UI', 16, 'bold'),
+            spacing3=8)
+        self.project_info_text.tag_configure(
+            'heading', font=('Microsoft YaHei UI', 12, 'bold'),
+            spacing1=12, spacing3=5)
+        self.project_info_text.tag_configure(
+            'body', spacing3=5, lmargin1=4, lmargin2=4)
+        self.project_info_text.tag_configure(
+            'bullet', lmargin1=12, lmargin2=28, spacing3=3)
+        self.project_info_text.tag_configure(
+            'meta', foreground='#777', spacing3=10)
+        self.project_info_text.tag_configure(
+            'link', foreground='#1769aa', underline=True)
+
+        self.notebook.add(connection_page, text='接入与运行')
+        self.notebook.add(user_voice_page, text='个人音色库')
+        self.notebook.add(log_page, text='实时日志')
+        self.notebook.add(about_page, text='项目说明')
+        self._render_project_info(
+            self.project_info_payload, self.project_info_source)
+        self._refresh_user_voice_status()
+        self._refresh_user_credit_status()
+
+    def _append_log(self, text, force=False):
+        if not force:
+            text = user_visible_log(text)
+            if text is None:
+                return
+        text = privacy.redact_gateway_text(
+            text,
+            self.gateway_var.get(),
+            product_mode=self.product_mode)
+        self.log.configure(state='normal')
+        tags = ('current',) if '当前台词' in text else ()
+        self.log.insert('end', text.rstrip() + '\n', tags)
+        self.log.see('end')
+        self.log.configure(state='disabled')
+
+    def _clear_log_display(self):
+        self.log.configure(state='normal')
+        self.log.delete('1.0', 'end')
+        self.log.configure(state='disabled')
+
+    def _render_project_info(self, payload, source='云端动态'):
+        payload = project_info_content.normalize_project_info(payload)
+        self.project_info_payload = payload
+        text = self.project_info_text
+        text.configure(state='normal')
+        text.delete('1.0', 'end')
+        text.insert('end', payload.get('title') or '项目说明', 'title')
+        meta = []
+        if payload.get('updated_at'):
+            meta.append('更新于 ' + payload['updated_at'])
+        if payload.get('version'):
+            meta.append('内容版本 %s' % payload['version'])
+        meta.append(source)
+        text.insert('end', '\n' + ' · '.join(meta), 'meta')
+        for index, section in enumerate(payload.get('sections') or []):
+            kind = section.get('type')
+            if kind == 'heading':
+                text.insert('end', '\n' + section.get('text', ''), 'heading')
+            elif kind == 'paragraph':
+                text.insert('end', '\n' + section.get('text', ''), 'body')
+            elif kind == 'bullets':
+                for item in section.get('items') or []:
+                    text.insert('end', '\n• ' + item, 'bullet')
+            elif kind == 'link':
+                url = section.get('url') or ''
+                tag = 'link_%d' % index
+                text.insert('end', '\n' + section.get('text', ''), ('body', tag))
+                text.tag_configure(tag, foreground='#1769aa', underline=True)
+                text.tag_bind(
+                    tag, '<Button-1>',
+                    lambda _event, value=url: self._open_project_link(value))
+        text.configure(state='disabled')
+        self.project_info_status_var.set('项目说明：%s' % source)
+
+    def _open_project_link(self, url):
+        if not url.startswith('https://'):
+            return 'break'
+        webbrowser.open(url, new=2)
+        return 'break'
+
+    def _check_project_info(self, base, token):
+        if not base or not token:
+            return
+        try:
+            response = None
+            for attempt in range(2):
+                try:
+                    response = requests.get(
+                        base.rstrip('/') + '/test/project_info',
+                        headers={'Authorization': 'Bearer ' + token},
+                        timeout=15, verify=self.gateway_verify)
+                    break
+                except (
+                        requests.exceptions.ConnectionError,
+                        requests.exceptions.ConnectTimeout,
+                        requests.exceptions.ChunkedEncodingError):
+                    if attempt:
+                        raise
+                    time.sleep(0.35)
+            if response is None:
+                raise RuntimeError('项目说明请求未返回响应')
+            if response.status_code == 429:
+                self.root.after(
+                    0, lambda: self.project_info_status_var.set(
+                        '项目说明：刷新过于频繁，继续显示缓存'))
+                return
+            response.raise_for_status()
+            payload = project_info_content.normalize_project_info(
+                response.json())
+            try:
+                project_info_content.save_cached_project_info(
+                    self.project_info_cache_path, payload)
+            except Exception:
+                pass
+        except Exception as exc:
+            self.root.after(
+                0, lambda message=str(exc)[:70]:
+                self.project_info_status_var.set(
+                    '项目说明：在线加载失败，继续显示缓存（%s）'
+                    % message))
+            return
+        self.root.after(
+            0, lambda data=payload: self._render_project_info(
+                data, '云端动态'))
+
+    def _refresh_project_info(self):
+        base = self.gateway_var.get().strip().rstrip('/')
+        invite_code = self.invite_var.get().strip()
+        if not base:
+            self.project_info_status_var.set('项目说明：服务地址未配置')
+            return
+        if not invite_code:
+            self.project_info_status_var.set('项目说明：请先填写邀请码')
+            return
+        self.project_info_status_var.set('项目说明：正在刷新...')
+        threading.Thread(
+            target=self._refresh_project_info_worker,
+            args=(base, invite_code), daemon=True).start()
+
+    def _refresh_project_info_worker(self, base, invite_code):
+        try:
+            _data, token_payload, _payload, _usage = (
+                self._verify_connection(base, invite_code))
+            token = token_payload.get('access_token') or ''
+        except Exception as exc:
+            message = str(exc)[:100]
+            self.root.after(
+                0, lambda text=message:
+                self.project_info_status_var.set(
+                    '项目说明：验证失败（%s）' % text))
+            return
+        self._check_project_info(base, token)
+
+    def _output_device_choices(self):
+        self.output_device_scan_error = ''
+        try:
+            devices = audio_player.list_output_devices()
+        except Exception as exc:
+            self.output_device_scan_error = str(exc)
+            devices = []
+        return ['自动（系统默认）'] + devices
+
+    def _select_initial_output_device(self):
+        values = self.output_device_values
+        desired = self.configured_output_device
+        if desired and desired in values:
+            self.output_device_var.set(desired)
+            self.output_device_status_var.set('播放设备：%s' % desired)
+        elif desired:
+            self.output_device_var.set('自动（系统默认）')
+            self.output_device_status_var.set(
+                '播放设备：未找到「%s」，使用系统默认' % desired)
+        elif audio_player.DEFAULT_OUTPUT_DEVICE in values:
+            self.output_device_var.set(audio_player.DEFAULT_OUTPUT_DEVICE)
+            self.output_device_status_var.set(
+                '播放设备：%s' % audio_player.DEFAULT_OUTPUT_DEVICE)
+        else:
+            self.output_device_var.set('自动（系统默认）')
+            self.output_device_status_var.set(
+                '播放设备：自动（系统默认，未找到 SteelSeries）')
+        self.output_device_combo.bind(
+            '<<ComboboxSelected>>', self._on_output_device_changed)
+
+    def _on_output_device_changed(self, _event=None):
+        value = self.output_device_var.get()
+        if value == '自动（系统默认）':
+            self.output_device_status_var.set('播放设备：自动（系统默认）')
+        else:
+            self.output_device_status_var.set('播放设备：%s' % value)
+
+    def _test_output_device(self):
+        if self.testing_output_device:
+            return
+        self.testing_output_device = True
+        self.test_output_button.configure(state='disabled')
+        self.output_device_status_var.set('播放设备测试：正在播放三声提示音...')
+        threading.Thread(
+            target=self._test_output_device_worker,
+            args=(self._selected_output_device(),),
+            daemon=True).start()
+
+    def _test_output_device_worker(self, device):
+        try:
+            result = audio_player.play_test_chime(device, count=3)
+            text = (
+                '播放设备测试完成：%s [%s]，请确认听到了三声提示音'
+                % (result.get('device_name') or '系统默认',
+                   result.get('host_name') or '系统接口'))
+            self.root.after(0, lambda value=text:
+                            self._finish_output_device_test(value))
+        except Exception as exc:
+            message = '播放设备测试失败：%s' % str(exc)[:120]
+            self.root.after(0, lambda value=message:
+                            self._finish_output_device_test(value, True))
+
+    def _finish_output_device_test(self, message, error=False):
+        self.testing_output_device = False
+        self.test_output_button.configure(state='normal')
+        self.output_device_status_var.set(message)
+        if error:
+            messagebox.showerror('播放设备测试失败', message)
+
+    def _selected_output_device(self):
+        value = self.output_device_var.get()
+        return '' if value == '自动（系统默认）' else value
+
+    def _on_volume_changed(self, value):
+        percent = max(0, min(125, int(round(float(value)))))
+        self.volume_text_var.set(
+            '整体配音音量：%d%%（下一句生效）' % percent)
+        if self._volume_save_after is not None:
+            try:
+                self.root.after_cancel(self._volume_save_after)
+            except Exception:
+                pass
+        self._volume_save_after = self.root.after(
+            350, self._persist_volume)
+
+    def _persist_volume(self):
+        self._volume_save_after = None
+        percent = max(0, min(125, int(round(self.volume_var.get()))))
+        runtime_paths.save_config({
+            'playback_volume_percent': percent,
+        })
+        self.volume_text_var.set(
+            '整体配音音量：%d%%（下一句生效）' % percent)
+
+    def _reset_volume(self):
+        if self._volume_save_after is not None:
+            try:
+                self.root.after_cancel(self._volume_save_after)
+            except Exception:
+                pass
+            self._volume_save_after = None
+        percent = runtime_paths.DEFAULT_PLAYBACK_VOLUME_PERCENT
+        self.volume_var.set(percent)
+        self.volume_text_var.set(
+            '整体配音音量：%d%%（下一句生效）' % percent)
+        self._persist_volume()
+
+    def _export_diagnostics(self):
+        if self.exporting_diagnostics:
+            return
+        initial_name = diagnostics.diagnostic_filename(
+            self.product_version)
+        output = filedialog.asksaveasfilename(
+            title='导出诊断包',
+            defaultextension='.zip',
+            initialfile=initial_name,
+            filetypes=[('ZIP 压缩包', '*.zip')])
+        if not output:
+            return
+        self.exporting_diagnostics = True
+        self.diagnostic_button.configure(state='disabled')
+        self.status_var.set('正在生成诊断包...')
+        ui_log = self.log.get('1.0', 'end-1c')
+        process_running = bool(
+            self.process is not None
+            and self.process.poll() is None)
+        args = (
+            output,
+            ROOT,
+            runtime_paths.user_root(),
+            runtime_paths.user_data_dir(),
+            self.product_version,
+            self.game_var.get().strip(),
+            ui_log,
+            process_running,
+            self.gateway_var.get().strip().rstrip('/'),
+            self.product_mode,
+        )
+        threading.Thread(
+            target=self._diagnostic_worker,
+            args=args,
+            daemon=True).start()
+
+    def _diagnostic_worker(
+            self, output, app_root, user_root, user_data,
+            product_version, game_path, ui_log, process_running,
+            gateway_url, product_mode):
+        try:
+            path = diagnostics.export_bundle(
+                output,
+                app_root,
+                user_root,
+                user_data,
+                product_version=product_version,
+                game_path=game_path,
+                ui_log=ui_log,
+                voice_process_running=process_running,
+                gateway_url=gateway_url,
+                product_mode=product_mode)
+        except Exception as exc:
+            self.root.after(
+                0, lambda message=str(exc): self._diagnostic_failed(
+                    message))
+            return
+        self.root.after(
+            0, lambda result=path: self._diagnostic_done(str(result)))
+
+    def _diagnostic_done(self, path):
+        self.exporting_diagnostics = False
+        self.diagnostic_button.configure(state='normal')
+        self.status_var.set('诊断包已导出')
+        self._append_log('[诊断] 诊断包已导出：%s' % path)
+        app_log.event('ui', 'diagnostic_export', path=path)
+        messagebox.showinfo(
+            '诊断包已导出',
+            '诊断包已保存到：\n%s\n\n'
+            '请通过 GitHub 私密安全报告或私下渠道发送。压缩包不包含 '
+            'config.json、邀请码、API Key、完整台词、说话人或本机绝对路径。'
+            % path)
+
+    def _diagnostic_failed(self, message):
+        message = privacy.redact_gateway_text(
+            message,
+            self.gateway_var.get(),
+            product_mode=self.product_mode)
+        self.exporting_diagnostics = False
+        self.diagnostic_button.configure(state='normal')
+        self.status_var.set('诊断包导出失败')
+        self._append_log('[诊断] 导出失败：%s' % message[:240])
+        messagebox.showerror(
+            '诊断包导出失败',
+            message[:500])
+
+    def _save(self):
+        values = {
+            'gateway_url': self.gateway_var.get().strip().rstrip('/'),
+            'gateway_invite_code': self.invite_var.get().strip(),
+            'use_user_voice': bool(self.use_user_voice_var.get()),
+            'output_device': self._selected_output_device(),
+            'playback_volume_percent': max(
+                0, min(125, int(round(self.volume_var.get())))),
+        }
+        entered_key = self.user_key_var.get().strip()
+        if entered_key:
+            user_voice.save_api_key(entered_key)
+            self.user_key_var.set('')
+            self._refresh_user_voice_status()
+        game = self.game_var.get().strip()
+        if game:
+            values['game_path'] = game
+        runtime_paths.save_config(values)
+        self.status_var.set('配置已保存')
+        self._append_log('[UI] 配置已保存到 %s' % runtime_paths.config_path())
+
+    def _refresh_user_voice_status(self):
+        key = user_voice.load_api_key()
+        state = user_voice.load_state()
+        matches = state.get('matches') or {}
+        ambiguous = state.get('ambiguous_matches') or {}
+        if not key:
+            self.user_voice_status_var.set('个人音色库：未配置 Breeze Key')
+        elif matches or ambiguous:
+            self.user_voice_status_var.set(
+                '个人音色库：已匹配 %d 个角色，跳过 %d 个同名冲突'
+                % (len(matches), len(ambiguous)))
+        else:
+            self.user_voice_status_var.set(
+                '个人音色库：Key 已保存，请扫描同名音色')
+
+    def _refresh_user_credit_status(self):
+        status = user_credit_meter.load_status()
+        if status:
+            self.user_credit_var.set(format_user_credit_status(status))
+        elif self.use_user_voice_var.get():
+            self.user_credit_var.set('个人音色积分：本次尚无统计')
+        else:
+            self.user_credit_var.set('个人音色积分：未启用')
+
+    def _scan_user_voices(self):
+        entered_key = self.user_key_var.get().strip()
+        if entered_key:
+            user_voice.save_api_key(entered_key)
+            self.user_key_var.set('')
+        key = user_voice.load_api_key()
+        if not key:
+            messagebox.showerror(
+                '缺少 Breeze Key',
+                '请先填写你自己的 Breeze API Key。')
+            return
+        self.scan_user_voice_button.configure(state='disabled')
+        self.user_voice_status_var.set('个人音色库：正在扫描...')
+        thread = threading.Thread(
+            target=self._scan_user_voice_worker,
+            args=(key,), daemon=True)
+        thread.start()
+
+    def _scan_user_voice_worker(self, key):
+        try:
+            base = self.gateway_var.get().strip().rstrip('/')
+            invite_code = self.invite_var.get().strip()
+            if not base or not invite_code:
+                raise RuntimeError('请先填写云端网关和邀请码')
+            _data, _token, payload, _usage = self._verify_connection(
+                base, invite_code)
+            obj = payload.get('obj_map') or {}
+            if not obj:
+                raise RuntimeError('网关 manifest 未返回角色映射')
+            state = user_voice.discover_personal_voices(obj, key)
+            user_voice.save_state(state)
+            matches = state.get('matches') or {}
+            runtime_paths.save_config({'use_user_voice': True})
+            self.root.after(
+                0, lambda: self._scan_user_voice_done(
+                    len(matches), state.get('personal_voice_count', 0),
+                    len(state.get('ambiguous_matches') or {})))
+        except Exception as exc:
+            self.root.after(
+                0, lambda message=str(exc): self._scan_user_voice_failed(
+                    message))
+
+    def _scan_user_voice_done(
+            self, match_count, voice_count, ambiguous_count):
+        self.scan_user_voice_button.configure(state='normal')
+        self.use_user_voice_var.set(True)
+        self._refresh_user_voice_status()
+        self.log_queue.put(
+            '[用户音色] 扫描完成：个人音色 %d 个，唯一匹配角色 %d 个，'
+            '同名冲突跳过 %d 个'
+            % (voice_count, match_count, ambiguous_count))
+        if self.process is not None and self.process.poll() is None:
+            self.user_voice_status_var.set(
+                '个人音色库：已扫描 %d 个同名角色（配音进程重启后生效）'
+                % match_count)
+            self.log_queue.put(
+                '[用户音色] 配音进程正在运行，需要重启后才能加载本次扫描结果')
+            if messagebox.askyesno(
+                    '个人音色已更新',
+                    '新的同名音色扫描结果需要重启配音进程才能生效。'
+                    '是否立即重启配音？'):
+                self.restart_voice_after_exit = True
+                self.status_var.set('正在重启配音以加载个人音色...')
+                self._stop_voice()
+
+    def _scan_user_voice_failed(self, message):
+        message = privacy.redact_gateway_text(
+            message,
+            self.gateway_var.get(),
+            product_mode=self.product_mode)
+        self.scan_user_voice_button.configure(state='normal')
+        self.user_voice_status_var.set('个人音色库：扫描失败')
+        self.log_queue.put('[用户音色] 扫描失败：%s' % message[:160])
+        messagebox.showerror('个人音色扫描失败', message[:200])
+
+    def _choose_game(self):
+        path = filedialog.askdirectory(title='选择活侠传游戏目录')
+        if path:
+            self.game_var.set(path)
+            self._refresh_runtime_status()
+
+    def _refresh_runtime_status(self):
+        game = self.game_var.get().strip()
+        if not self._game_valid():
+            self.runtime_var.set('运行组件：请选择包含 Mortal.exe 的游戏目录')
+            self.runtime_button.configure(
+                text='安装运行组件', state='disabled')
+            return
+        try:
+            state = bepinex_install.inspect_runtime(ROOT, game)
+        except Exception as exc:
+            self.runtime_var.set('运行组件：检查失败')
+            self.runtime_button.configure(
+                text='修复运行组件', state='normal')
+            self._append_log('[运行组件] 检查失败：%s' % exc)
+            return
+        if not state['package_available']:
+            self.runtime_var.set('运行组件：产品未内置 BepInEx')
+            self.runtime_button.configure(
+                text='安装运行组件', state='disabled')
+            return
+        if state['complete']:
+            if state['bundle_match']:
+                self.runtime_var.set(
+                    '运行组件：已安装（BepInEx %s）'
+                    % bepinex_install.BEPINEX_VERSION)
+            else:
+                self.runtime_var.set(
+                    '运行组件：已检测到 BepInEx，如异常可点击修复')
+            self.runtime_button.configure(
+                text='修复运行组件', state='normal')
+        else:
+            missing = len(state['missing'])
+            if missing >= len(bepinex_install.REQUIRED_FILES):
+                text = '运行组件：未安装'
+            else:
+                text = '运行组件：不完整（缺少 %d 个核心文件）' % missing
+            self.runtime_var.set(text)
+            self.runtime_button.configure(
+                text='安装运行组件', state='normal')
+
+    def _install_runtime_component(self):
+        if not self._game_valid():
+            messagebox.showerror(
+                '游戏目录无效',
+                '请先选择包含 Mortal.exe 的游戏目录。')
+            return False
+        if plugin_install.is_game_running():
+            messagebox.showwarning(
+                '游戏正在运行',
+                '安装或修复运行组件前，请先完全退出游戏。')
+            return False
+        state = bepinex_install.inspect_runtime(
+            ROOT, self.game_var.get().strip())
+        if state['complete'] and state['bundle_match']:
+            detail = '当前运行组件已完整，是否重新覆盖修复？'
+        elif state['complete']:
+            detail = (
+                '检测到已有 BepInEx。修复会覆盖内置版本涉及的核心文件，'
+                '覆盖前会保存原文件备份。是否继续？')
+        else:
+            detail = (
+                '将为游戏安装 BepInEx %s 和台词录制插件。'
+                '已有同名核心文件会先备份。是否继续？'
+                % bepinex_install.BEPINEX_VERSION)
+        if not messagebox.askyesno('安装运行组件', detail):
+            return False
+        try:
+            self.root.configure(cursor='watch')
+            runtime_result = bepinex_install.install_runtime(
+                ROOT,
+                self.game_var.get().strip(),
+                runtime_paths.user_root())
+            plugin_result = plugin_install.install_plugin(
+                ROOT,
+                self.game_var.get().strip(),
+                runtime_paths.user_data_dir())
+            self._append_log(
+                '[运行组件] BepInEx %s 已就绪，更新 %d 个文件，插件=%s'
+                % (bepinex_install.BEPINEX_VERSION,
+                   len(runtime_result['written']),
+                   '已更新' if plugin_result['copied'] else '无变化'))
+            self._refresh_runtime_status()
+            return True
+        except Exception as exc:
+            self._append_log('[运行组件] 安装失败：%s' % exc)
+            messagebox.showerror(
+                '运行组件安装失败',
+                '请完全退出游戏后重试。\n\n%s' % exc)
+            self._refresh_runtime_status()
+            return False
+        finally:
+            self.root.configure(cursor='')
+
+    def _ensure_runtime_ready(self):
+        game = self.game_var.get().strip()
+        state = bepinex_install.inspect_runtime(ROOT, game)
+        if state['complete']:
+            bepinex_install.register_game(
+                game, runtime_paths.user_root())
+            return True
+        if not state['package_available']:
+            messagebox.showerror(
+                '缺少运行组件',
+                '产品包未内置 BepInEx，请重新安装或更新产品。')
+            return False
+        if not messagebox.askyesno(
+                '缺少运行组件',
+                '当前游戏没有完整的 BepInEx，台词插件无法加载。\n\n'
+                '是否立即安装 BepInEx %s？'
+                % bepinex_install.BEPINEX_VERSION):
+            return False
+        return self._install_runtime_component()
+
+    def _ensure_tunnel(self):
+        """For local test URLs, start SSH forwarding automatically."""
+        if runtime_paths.product_mode():
+            return
+        parsed = urlparse(self.gateway_var.get().strip())
+        if parsed.hostname not in ('127.0.0.1', 'localhost', '::1'):
+            return
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        if port != 18000:
+            return
+        if self._port_open(port):
+            self.status_var.set('已连接现有本地网关隧道')
+            return
+        if self.tunnel_process is not None and self.tunnel_process.poll() is None:
+            return
+        tunnel_host = os.environ.get('HUOXIA_DEV_TUNNEL_HOST', '').strip()
+        tunnel_key = os.environ.get('HUOXIA_DEV_TUNNEL_KEY', '').strip()
+        if not tunnel_host or not tunnel_key:
+            self._append_log(
+                '[UI] 未配置 HUOXIA_DEV_TUNNEL_HOST / '
+                'HUOXIA_DEV_TUNNEL_KEY，无法自动连接本地测试网关。')
+            self.status_var.set('本地测试隧道未配置')
+            return
+        key = Path(tunnel_key).expanduser()
+        if not key.is_file():
+            self._append_log(
+                '[UI] 未找到 HUOXIA_DEV_TUNNEL_KEY 指定的 SSH 私钥。')
+            self.status_var.set('缺少 SSH 私钥，无法自动连接测试网关')
+            return
+        ssh = shutil.which('ssh.exe') or shutil.which('ssh')
+        if not ssh:
+            self._append_log('[UI] 找不到 ssh.exe。')
+            return
+        cmd = [
+            ssh, '-i', str(key),
+            '-o', 'IdentitiesOnly=yes',
+            '-o', 'BatchMode=yes',
+            '-o', 'ExitOnForwardFailure=yes',
+            '-o', 'ServerAliveInterval=30',
+            '-N', '-L', '18000:127.0.0.1:8000',
+            tunnel_host,
+        ]
+        try:
+            self.tunnel_process = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding='utf-8', errors='replace', bufsize=1,
+                creationflags=(
+                    subprocess.CREATE_NO_WINDOW
+                    if os.name == 'nt' else 0))
+        except Exception as exc:
+            self._append_log('[UI] 自动隧道启动失败：%s' % exc)
+            self.status_var.set('自动隧道启动失败')
+            return
+        self._append_log('[UI] 已自动建立本地 SSH 隧道。')
+        self.status_var.set('正在连接本地网关...')
+        threading.Thread(
+            target=self._read_tunnel,
+            args=(self.tunnel_process,), daemon=True).start()
+
+    @staticmethod
+    def _port_open(port):
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=0.4):
+                return True
+        except OSError:
+            return False
+
+    def _read_tunnel(self, process):
+        try:
+            for line in process.stdout:
+                if line.strip():
+                    self.log_queue.put('[隧道] ' + line.rstrip())
+        finally:
+            self.log_queue.put(('__TUNNEL_EXIT__', process.poll()))
+
+    def _test_connection(self):
+        if self.process is not None and self.process.poll() is None:
+            messagebox.showinfo('提示', '配音已经启动。')
+            return
+        self._save()
+        self.status_var.set('正在测试连接...')
+        threading.Thread(target=self._test_worker, daemon=True).start()
+
+    def _test_worker(self):
+        base = self.gateway_var.get().strip().rstrip('/')
+        invite_code = self.invite_var.get().strip()
+        if not base:
+            self._ui_status('服务地址未配置')
+            self.log_queue.put(
+                '[UI] 测试失败：产品包未配置云端网关地址。')
+            return
+        if not invite_code:
+            self._ui_status('请填写邀请码')
+            self.log_queue.put('[UI] 测试失败：邀请码为空。')
+            return
+        try:
+            data, token_payload, payload, usage = self._verify_connection(
+                base, invite_code)
+            self._update_usage_label(usage)
+            slots = len((payload.get('voice_slots') or {}).get('slots') or [])
+            if usage.get('invite_credits_exhausted'):
+                self._ui_status('已连接 | 邀请码积分已用完')
+            else:
+                self._ui_status(
+                    '已连接 | 邀请码有效 | provider=%s | 云端槽位=%d | manifest=%s'
+                    % (data.get('provider'), slots,
+                       payload.get('version', '?')))
+            self.log_queue.put(
+                '[UI] 邀请码验证成功：token有效期=%s秒，provider=%s，槽位=%d，sync_error=%s'
+                % (token_payload.get('expires_in', '?'),
+                   data.get('provider'), slots,
+                   payload.get('sync_error', '')))
+            self._check_product_update(
+                base, token_payload.get('access_token') or '')
+            self._check_project_info(
+                base, token_payload.get('access_token') or '')
+        except InviteCodeError as exc:
+            self._ui_status('邀请码无效')
+            self.log_queue.put('[UI] 邀请码无效：%s' % exc)
+        except Exception as exc:
+            self._ui_status('连接失败：%s' % str(exc)[:100])
+            self.log_queue.put('[UI] 连接失败：%s' % exc)
+
+    def _verify_connection(self, base, invite_code):
+        return verify_connection(
+            base, invite_code, self.client_id,
+            verify=self.gateway_verify)
+
+    def _check_product_update(self, base, token):
+        if not self.product_mode or not token:
+            return
+        try:
+            response = requests.get(
+                base.rstrip('/') + '/test/product',
+                headers={'Authorization': 'Bearer ' + token},
+                timeout=15, verify=self.gateway_verify)
+            if response.status_code == 404:
+                return
+            response.raise_for_status()
+            release = response.json()
+        except Exception:
+            return
+        current = version_tuple(self.product_version)
+        latest = version_tuple(release.get('version'))
+        if latest <= current:
+            return
+        self.available_release = release
+        self.update_token = token
+        self.update_version = str(release.get('version') or '')
+
+        def apply_update():
+            self.update_var.set(
+                '客户端版本：%s → %s（服务端有更新）'
+                % (self.product_version, release.get('version')))
+            if self.update_version != getattr(
+                    self, '_announced_update_version', ''):
+                self._announced_update_version = self.update_version
+                self.log_queue.put(
+                    '[更新] 发现新版本 %s，当前版本 %s；%s'
+                    % (release.get('version'), self.product_version,
+                       release.get('notes') or '可点击“安装更新”自动升级'))
+            self.status_var.set(
+                '发现新版本 %s，可继续当前测试或安装更新'
+                % release.get('version'))
+            self.update_button.configure(state='normal')
+        self.root.after(0, apply_update)
+
+    def _install_update(self):
+        if self.updating or not self.available_release:
+            return
+        version = str(self.available_release.get('version') or '')
+        try:
+            incremental = updater.incremental_metadata(
+                self.available_release, self.product_version)
+        except Exception:
+            incremental = None
+        mode = '增量更新' if incremental else '完整安装包'
+        size = (
+            int(incremental.get('file_size') or 0)
+            if incremental else int(
+                self.available_release.get('file_size') or 0))
+        size_text = (
+            '，约 %.1f MB' % (size / 1048576.0)
+            if size else '')
+        if not messagebox.askyesno(
+                '安装更新',
+                '将通过%s下载并安装版本 %s%s。\n\n'
+                '安装前会停止当前配音，用户配置和本地配音缓存会保留。'
+                '是否继续？' % (mode, version, size_text)):
+            return
+        self.update_button.configure(state='disabled')
+        self.status_var.set('正在下载更新 %s...' % version)
+        self.log_queue.put(
+            '[更新] 开始下载版本 %s（%s）' % (version, mode))
+        args = (
+            self.gateway_var.get().strip().rstrip('/'),
+            self.update_token,
+            dict(self.available_release),
+            runtime_paths.user_root() / 'updates',
+            self.product_version,
+        )
+        threading.Thread(
+            target=self._download_update_worker,
+            args=args,
+            daemon=True).start()
+
+    def _download_update_worker(
+            self, base, token, release, destination_dir,
+            current_version):
+        last_report = [0.0]
+
+        def progress(received, total, percent):
+            now = time.time()
+            if percent not in (-1, 100) and now - last_report[0] < 0.5:
+                return
+            last_report[0] = now
+            if total:
+                message = '[更新] 已下载 %.1f / %.1f MB（%d%%）' % (
+                    received / 1048576.0, total / 1048576.0, percent)
+                status = '正在下载更新：%d%%' % percent
+            else:
+                message = '[更新] 已下载 %.1f MB' % (
+                    received / 1048576.0)
+                status = '正在下载更新...'
+            self.root.after(0, lambda: self.status_var.set(status))
+            self.log_queue.put(message)
+
+        try:
+            incremental = updater.incremental_metadata(
+                release, current_version)
+            if incremental:
+                target = updater.download_incremental(
+                    base, token, release, current_version,
+                    destination_dir,
+                    verify=self.gateway_verify,
+                    progress=progress)
+                kind = 'incremental'
+            else:
+                target = updater.download_update(
+                    base, token, release, destination_dir,
+                    verify=self.gateway_verify,
+                    progress=progress)
+                kind = 'full'
+        except Exception as exc:
+            self.root.after(
+                0, lambda message=str(exc): self._update_failed(message))
+            return
+        self.root.after(
+            0, lambda path=target, mode=kind:
+            self._apply_downloaded_update(path, mode))
+
+    def _update_failed(self, message):
+        message = privacy.redact_gateway_text(
+            message,
+            self.gateway_var.get(),
+            product_mode=self.product_mode)
+        self.status_var.set('更新失败')
+        self.log_queue.put('[更新] 失败：%s' % message[:240])
+        self.update_button.configure(
+            state='normal' if self.available_release else 'disabled')
+        messagebox.showerror('更新失败', message[:400])
+
+    def _apply_downloaded_update(self, package_path, kind='full'):
+        version = str(self.available_release.get('version') or '')
+        self.status_var.set('正在安装更新 %s...' % version)
+        package_label = '增量补丁' if kind == 'incremental' else '安装包'
+        self.log_queue.put(
+            '[更新] %s校验通过，准备重启并安装' % package_label)
+        if self.process is not None and self.process.poll() is None:
+            self._stop_voice(wait=True)
+        if (self.tunnel_process is not None
+                and self.tunnel_process.poll() is None):
+            try:
+                self.tunnel_process.terminate()
+            except Exception:
+                pass
+        try:
+            release = self.available_release or {}
+            app_log.event(
+                'ui', 'update_install', version=version,
+                installer=str(package_path), update_kind=kind)
+            if kind == 'incremental':
+                incremental = updater.incremental_metadata(
+                    release, self.product_version)
+                if incremental is None:
+                    raise updater.UpdateError('增量更新基线已失效')
+                updater.launch_incremental_update(
+                    package_path,
+                    ROOT.parent,
+                    os.getpid(),
+                    incremental['base_version'],
+                    incremental['version'])
+            else:
+                updater.launch_update(
+                    package_path,
+                    ROOT.parent,
+                    os.getpid(),
+                    expected_sha256=str(release.get('sha256') or ''),
+                    expected_size=int(release.get('file_size') or 0))
+        except Exception as exc:
+            self._update_failed(str(exc))
+            return
+        self.updating = True
+        self.root.destroy()
+
+    def _update_usage_label(self, usage):
+        usage = usage or {}
+        invite_used = float(usage.get('invite_credits_used') or 0)
+        invite_limit = float(usage.get('invite_credits_limit') or 0)
+        invite_remaining = max(0.0, invite_limit - invite_used)
+        daily_used = float(usage.get('credits_used') or 0)
+        daily_limit = float(usage.get('credits_limit') or 0)
+        invite_text = (
+            '不限（已用 %.2f）' % invite_used
+            if invite_limit <= 0
+            else '已用 %.2f / 总额 %.2f（剩余 %.2f）'
+            % (invite_used, invite_limit, invite_remaining))
+        daily_text = (
+            '本客户端今日积分：已用 %.2f（不限）' % daily_used
+            if daily_limit <= 0
+            else '本客户端今日积分：%.2f / %.2f'
+            % (daily_used, daily_limit))
+        self.usage_var.set(
+            '邀请码累计积分：%s | %s' % (invite_text, daily_text))
+        self.validity_var.set(format_invite_validity(
+            usage.get('invite_expires_at') or 0))
+
+    def _ui_status(self, text):
+        self.root.after(0, lambda: self.status_var.set(text))
+
+    def _start_voice(self):
+        if self.process is not None and self.process.poll() is None:
+            messagebox.showinfo('提示', '配音已经在运行。')
+            return
+        if self.validating:
+            return
+        if not self._game_valid():
+            messagebox.showerror(
+                '游戏目录无效',
+                '请先选择包含 Mortal.exe 的游戏目录。')
+            return
+        if not self._ensure_plugin_installed():
+            return
+        self._save()
+        invite_code = self.invite_var.get().strip()
+        if not self.gateway_var.get().strip():
+            messagebox.showerror(
+                '服务地址未配置',
+                '产品包未配置云端网关地址，请联系发布者更新软件。')
+            return
+        if not invite_code:
+            messagebox.showerror('邀请码无效', '请先填写邀请码。')
+            return
+        if self.use_user_voice_var.get():
+            state = user_voice.load_state()
+            if not user_voice.load_api_key() or not (state.get('matches') or {}):
+                messagebox.showerror(
+                    '个人音色库未准备',
+                    '已启用个人音色，但还没有有效的同名音色扫描结果。'
+                    '请先填写 Breeze API Key 并点击“扫描同名音色”。')
+                return
+        self.validating = True
+        self.start_button.configure(state='disabled')
+        self.status_var.set('正在验证邀请码...')
+        self.log_queue.put('[UI] 启动前验证邀请码...')
+        threading.Thread(
+            target=self._preflight_worker,
+            args=(self.gateway_var.get().strip().rstrip('/'), invite_code),
+            daemon=True).start()
+
+    def _preflight_worker(self, base, invite_code):
+        try:
+            data, token_payload, payload, usage = self._verify_connection(
+                base, invite_code)
+        except InviteCodeError as exc:
+            self.root.after(
+                0, lambda message=str(exc): self._preflight_failed(message))
+            return
+        except Exception as exc:
+            self.root.after(
+                0, lambda message=str(exc): self._preflight_failed(
+                    '无法连接配音网关：%s' % message[:120]))
+            return
+        self.root.after(
+            0, lambda usage_payload=usage: self._preflight_ready(
+                usage_payload))
+        self._check_product_update(
+            base, token_payload.get('access_token') or '')
+        self._check_project_info(
+            base, token_payload.get('access_token') or '')
+
+    def _preflight_ready(self, usage):
+        self.validating = False
+        self._update_usage_label(usage)
+        if usage.get('invite_credits_exhausted'):
+            used = float(usage.get('invite_credits_used') or 0)
+            limit = float(usage.get('invite_credits_limit') or 0)
+            self._preflight_failed(
+                '邀请码积分已用完：已用 %.2f / 总额 %.2f。请创建新邀请码。'
+                % (used, limit))
+            return
+        self._launch_voice_process()
+
+    def _preflight_failed(self, message):
+        message = privacy.redact_gateway_text(
+            message,
+            self.gateway_var.get(),
+            product_mode=self.product_mode)
+        self.validating = False
+        self.start_button.configure(
+            state='normal' if self._game_valid() else 'disabled')
+        self.status_var.set('未启动：邀请码或网关不可用')
+        self._append_log('[UI] 启动已取消：%s' % message)
+        messagebox.showerror('无法启动配音', message)
+
+    def _launch_voice_process(self):
+        self.validating = False
+        user_credit_meter.clear_status()
+        self.user_credit_var.set(
+            '个人音色积分：等待会话启动'
+            if self.use_user_voice_var.get()
+            else '个人音色积分：未启用')
+        device = self._selected_output_device()
+        cmd = build_voice_command(
+            sys.executable,
+            ROOT / 'engine' / 'live_tts.py',
+            device)
+        env = os.environ.copy()
+        env['PYTHONUNBUFFERED'] = '1'
+        env['PYTHONIOENCODING'] = 'utf-8'
+        env['NO_COLOR'] = '1'
+        env['HUOXIA_UI_MODE'] = '1'
+        try:
+            self.process = subprocess.Popen(
+                cmd, cwd=str(ROOT), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding='utf-8', errors='replace',
+                bufsize=1,
+                creationflags=(
+                    subprocess.CREATE_NEW_PROCESS_GROUP
+                    if os.name == 'nt' else 0))
+        except Exception as exc:
+            self.start_button.configure(state='normal')
+            messagebox.showerror('启动失败', str(exc))
+            return
+        self.start_button.configure(state='disabled')
+        self.stop_button.configure(state='normal')
+        self.status_var.set('配音进程中...')
+        app_log.event('ui', 'voice_process_start', pid=self.process.pid)
+        threading.Thread(
+            target=self._read_process, args=(self.process,),
+            daemon=True).start()
+
+    def _read_process(self, process):
+        try:
+            for line in process.stdout:
+                app_log.write_line(
+                    'live_tts',
+                    privacy.redact_gateway_text(
+                        line.rstrip(),
+                        self.gateway_url,
+                        product_mode=self.product_mode))
+                visible = user_visible_log(line)
+                if visible is not None:
+                    self.log_queue.put(visible)
+        finally:
+            self.log_queue.put(('__EXIT__', process.poll()))
+
+    def _poll_log(self):
+        try:
+            while True:
+                item = self.log_queue.get_nowait()
+                if isinstance(item, tuple) and item[0] == '__EXIT__':
+                    self._append_log('[UI] 配音进程已退出，代码=%s' % item[1])
+                    self.process = None
+                    self.start_button.configure(state='normal')
+                    self.stop_button.configure(state='disabled')
+                    self.status_var.set('配音已停止')
+                    if self.restart_voice_after_exit:
+                        self.restart_voice_after_exit = False
+                        self.status_var.set('正在重启配音以加载个人音色...')
+                        self.root.after(250, self._start_voice)
+                elif (isinstance(item, tuple)
+                      and item[0] == '__TUNNEL_EXIT__'):
+                    self._append_log('[UI] SSH 隧道已退出，代码=%s' % item[1])
+                else:
+                    self._append_log(item)
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll_log)
+
+    def _stop_voice(self, wait=False):
+        if self.process is not None and self.process.poll() is None:
+            app_log.event('ui', 'voice_process_stop', pid=self.process.pid)
+            try:
+                self.process.terminate()
+            except Exception:
+                pass
+            self.status_var.set('正在停止...')
+            if wait:
+                try:
+                    self.process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    try:
+                        self.process.kill()
+                        self.process.wait(timeout=3)
+                    except Exception:
+                        pass
+
+    def _start_game(self):
+        game = self.game_var.get().strip()
+        exe = Path(game) / 'Mortal.exe'
+        if not exe.is_file():
+            messagebox.showerror('游戏目录无效', '找不到：%s' % exe)
+            return
+        if not self._ensure_plugin_installed():
+            return
+        try:
+            subprocess.Popen([str(exe)], cwd=game)
+            self._append_log('[UI] 已启动游戏：%s' % exe)
+        except Exception as exc:
+            messagebox.showerror('启动游戏失败', str(exc))
+
+    def _ensure_plugin_installed(self):
+        game = self.game_var.get().strip()
+        try:
+            if not self._ensure_runtime_ready():
+                return False
+            install = plugin_install.install_plugin(
+                ROOT, game, runtime_paths.user_data_dir())
+            if install['copied']:
+                self._append_log(
+                    '[插件] 已安装/更新录制插件：%s'
+                    % install['plugin_path'])
+            elif install['path_updated']:
+                self._append_log(
+                    '[插件] 已更新录制插件数据路径：%s'
+                    % install['plugin_path'])
+            runtime_status = plugin_install.loaded_plugin_status(
+                runtime_paths.user_data_dir())
+            if (runtime_status['game_pids']
+                    and not runtime_status['valid']):
+                self._append_log(
+                    '[插件] 当前游戏进程未加载插件：游戏PID=%s，'
+                    '插件PID=%s，原因=%s'
+                    % (runtime_status['game_pids'],
+                       runtime_status['runtime_pid'],
+                       runtime_status['reason']))
+                messagebox.showwarning(
+                    '需要重启游戏',
+                    '当前运行的游戏进程没有加载录制插件。\n\n'
+                    '请完全退出游戏，再从 UI 点击“启动游戏”。\n'
+                    '只重新开始剧情或重新启动配音进程都不够。')
+                return False
+            return True
+        except Exception as exc:
+            messagebox.showerror(
+                '插件安装失败',
+                '请先完全退出游戏，再重试。\n\n%s' % exc)
+            return False
+
+    def _game_valid(self):
+        game = self.game_var.get().strip()
+        return bool(game) and (Path(game) / 'Mortal.exe').is_file()
+
+    def _refresh_status(self):
+        if self.process is None or self.process.poll() is not None:
+            start_state = (
+                'disabled' if self.validating
+                else ('normal' if self._game_valid() else 'disabled'))
+            self.start_button.configure(
+                state=start_state)
+            self.stop_button.configure(state='disabled')
+        self._refresh_user_credit_status()
+        self.root.after(1000, self._refresh_status)
+
+    def _close(self):
+        if self.updating:
+            self.root.destroy()
+            return
+        self.restart_voice_after_exit = False
+        if self.process is not None and self.process.poll() is None:
+            if not messagebox.askyesno('退出', '配音仍在运行，是否停止并退出？'):
+                return
+            self._stop_voice()
+        if (self.tunnel_process is not None
+                and self.tunnel_process.poll() is None):
+            try:
+                self.tunnel_process.terminate()
+            except Exception:
+                pass
+        self.root.destroy()
+
+
+def main():
+    app_log.install_exception_hooks('ui')
+    app_log.event('ui', 'app_start')
+    lock = single_instance.acquire('HuoxiaPeiyin.UI')
+    if lock is None:
+        messagebox.showinfo(
+            '活侠传云端配音',
+            '程序已经在运行，请切换到现有窗口。')
+        return
+    try:
+        root = tk.Tk()
+        VoiceApp(root)
+        root.mainloop()
+    finally:
+        single_instance.release(lock, 'HuoxiaPeiyin.UI')
+        app_log.event('ui', 'app_exit')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,10 @@
+{
+  "name": "BepInEx",
+  "version": "5.4.23.2",
+  "platform": "win_x64",
+  "source": "https://github.com/BepInEx/BepInEx/releases/tag/v5.4.23.2",
+  "package": "BepInEx_win_x64_5.4.23.2.zip",
+  "package_sha256": "f752ce4e838f4c305b9da1404b6745f2cff23b8bfd494f79f0c84d0a01f59b46",
+  "bepinex_license": "MIT",
+  "unity_doorstop_license": "LGPL-2.1"
+}
