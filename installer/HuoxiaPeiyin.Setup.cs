@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -431,13 +432,50 @@ namespace HuoxiaPeiyinSetup
                 ProductName + ".lnk");
             if (File.Exists(startMenu)) File.Delete(startMenu);
             if (File.Exists(desktop)) File.Delete(desktop);
-            string command = "/c timeout /t 2 /nobreak >nul & rmdir /s /q "
-                + Quote(targetDir);
+            ScheduleSelfDelete(targetDir);
+        }
+
+        private static void ScheduleSelfDelete(string targetDir)
+        {
+            targetDir = Path.GetFullPath(targetDir)
+                .TrimEnd(Path.DirectorySeparatorChar,
+                    Path.AltDirectorySeparatorChar);
+            string parent = Path.GetDirectoryName(targetDir);
+            string root = Path.GetPathRoot(targetDir);
+            if (string.IsNullOrEmpty(parent)
+                    || string.Equals(
+                        targetDir, root,
+                        StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    "拒绝删除不安全的安装目录：" + targetDir);
+            }
+            string powershell = Path.Combine(
+                Environment.GetFolderPath(
+                    Environment.SpecialFolder.System),
+                @"WindowsPowerShell\v1.0\powershell.exe");
+            if (!File.Exists(powershell))
+                throw new FileNotFoundException(
+                    "找不到用于完成卸载的系统组件。", powershell);
+            string escapedTarget = targetDir.Replace("'", "''");
+            string script =
+                "$target = '" + escapedTarget + "'; " +
+                "Start-Sleep -Milliseconds 1200; " +
+                "for ($attempt = 0; $attempt -lt 40; $attempt++) { " +
+                "if (-not (Test-Path -LiteralPath $target)) { exit 0 }; " +
+                "Remove-Item -LiteralPath $target -Recurse -Force " +
+                "-ErrorAction SilentlyContinue; " +
+                "if (-not (Test-Path -LiteralPath $target)) { exit 0 }; " +
+                "Start-Sleep -Milliseconds 500 }; exit 1";
+            string encoded = Convert.ToBase64String(
+                Encoding.Unicode.GetBytes(script));
             Process.Start(new ProcessStartInfo
             {
-                FileName = Path.Combine(
-                    Environment.SystemDirectory, "cmd.exe"),
-                Arguments = command,
+                FileName = powershell,
+                Arguments =
+                    "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden "
+                    + "-ExecutionPolicy Bypass -EncodedCommand " + encoded,
+                WorkingDirectory = parent,
                 WindowStyle = ProcessWindowStyle.Hidden,
                 UseShellExecute = false,
                 CreateNoWindow = true
