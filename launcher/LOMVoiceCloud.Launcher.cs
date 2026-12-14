@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
 
-namespace HuoxiaPeiyinLauncher
+namespace LOMVoiceCloudLauncher
 {
     internal static class Program
     {
@@ -20,7 +20,7 @@ namespace HuoxiaPeiyinLauncher
             {
                 MessageBox.Show(
                     "产品文件不完整，请重新安装。",
-                    "活侠传云端配音",
+                    "LOMVoiceCloud",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
                 return;
@@ -58,7 +58,7 @@ namespace HuoxiaPeiyinLauncher
             {
                 MessageBox.Show(
                     "启动失败：\r\n" + error.Message,
-                    "活侠传云端配音",
+                    "LOMVoiceCloud",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
             }

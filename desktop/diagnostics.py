@@ -151,6 +151,7 @@ def _product_file_summary(app_root):
         app_root / 'desktop' / 'diagnostics.py',
         app_root / 'plugin' / 'bin' / 'LomVoiceSpy.dll',
         app_root / 'bepinex' / 'BepInEx_win_x64_5.4.23.2.zip',
+        install_root / 'LOMVoiceCloud.exe',
         install_root / '启动器.exe',
         install_root / 'Uninstall.exe',
     )

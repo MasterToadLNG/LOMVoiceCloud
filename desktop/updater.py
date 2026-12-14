@@ -30,11 +30,11 @@ def safe_version(value):
 
 
 def update_filename(version):
-    return 'HuoxiaPeiyin-Setup-%s.exe' % safe_version(version)
+    return 'LOMVoiceCloud-Setup-%s.exe' % safe_version(version)
 
 
 def patch_filename(base_version, version):
-    return 'HuoxiaPeiyin-Patch-%s-to-%s.zip' % (
+    return 'LOMVoiceCloud-Patch-%s-to-%s.zip' % (
         safe_version(base_version), safe_version(version))
 
 
@@ -94,13 +94,17 @@ def file_sha256(path):
 
 def cleanup_old_installers(destination_dir, keep=2):
     destination_dir = Path(destination_dir)
-    for partial in destination_dir.glob('HuoxiaPeiyin-Setup-*.exe.part'):
-        try:
-            partial.unlink()
-        except OSError:
-            pass
-    installers = sorted(
-        destination_dir.glob('HuoxiaPeiyin-Setup-*.exe'),
+    installers = []
+    for prefix in ('LOMVoiceCloud', 'HuoxiaPeiyin'):
+        for partial in destination_dir.glob(
+                prefix + '-Setup-*.exe.part'):
+            try:
+                partial.unlink()
+            except OSError:
+                pass
+        installers.extend(
+            destination_dir.glob(prefix + '-Setup-*.exe'))
+    installers.sort(
         key=lambda path: path.stat().st_mtime,
         reverse=True)
     for path in installers[max(1, int(keep)):]:
@@ -200,13 +204,16 @@ def download_update(
 
 def cleanup_old_patches(destination_dir, keep=2):
     destination_dir = Path(destination_dir)
-    for partial in destination_dir.glob('HuoxiaPeiyin-Patch-*.zip.part'):
-        try:
-            partial.unlink()
-        except OSError:
-            pass
-    patches = sorted(
-        destination_dir.glob('HuoxiaPeiyin-Patch-*.zip'),
+    patches = []
+    for prefix in ('LOMVoiceCloud', 'HuoxiaPeiyin'):
+        for partial in destination_dir.glob(
+                prefix + '-Patch-*.zip.part'):
+            try:
+                partial.unlink()
+            except OSError:
+                pass
+        patches.extend(destination_dir.glob(prefix + '-Patch-*.zip'))
+    patches.sort(
         key=lambda path: path.stat().st_mtime,
         reverse=True)
     for path in patches[max(1, int(keep)):]:

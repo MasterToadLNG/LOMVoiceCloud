@@ -42,6 +42,7 @@ class DiagnosticBundleTests(unittest.TestCase):
                     app_root / 'plugin' / 'bin' / 'LomVoiceSpy.dll',
                     app_root / 'bepinex' /
                     'BepInEx_win_x64_5.4.23.2.zip',
+                    install_root / 'LOMVoiceCloud.exe',
                     install_root / '启动器.exe',
                     install_root / 'Uninstall.exe'):
                 path.write_bytes(b'test-file')
