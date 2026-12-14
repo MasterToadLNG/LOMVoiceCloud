@@ -42,7 +42,7 @@ class UpdaterTests(unittest.TestCase):
     def test_update_filename_is_safe(self):
         self.assertEqual(
             updater.update_filename('0.1.1'),
-            'HuoxiaPeiyin-Setup-0.1.1.exe')
+            'LOMVoiceCloud-Setup-0.1.1.exe')
         with self.assertRaises(updater.UpdateError):
             updater.update_filename('../outside')
 
@@ -66,7 +66,7 @@ class UpdaterTests(unittest.TestCase):
                 progress=lambda *args: progress.append(args),
                 session=session)
             self.assertEqual(target.read_bytes(), content)
-            self.assertEqual(target.name, 'HuoxiaPeiyin-Setup-0.1.1.exe')
+            self.assertEqual(target.name, 'LOMVoiceCloud-Setup-0.1.1.exe')
             self.assertEqual(
                 session.request[0],
                 'https://gateway.test/test/product/download')
@@ -166,7 +166,7 @@ class UpdaterTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), content)
             self.assertEqual(
                 target.name,
-                'HuoxiaPeiyin-Patch-0.8.0-to-0.8.1.zip')
+                'LOMVoiceCloud-Patch-0.8.0-to-0.8.1.zip')
             self.assertEqual(
                 session.request[0],
                 'https://gateway.test/test/product/patch')
@@ -177,7 +177,7 @@ class UpdaterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / 'app').mkdir()
-            installer = root / 'HuoxiaPeiyin-Setup-0.1.1.exe'
+            installer = root / 'LOMVoiceCloud-Setup-0.1.1.exe'
             installer.write_bytes(b'exe')
             result = updater.launch_update(
                 installer, root, os.getpid())
@@ -192,7 +192,7 @@ class UpdaterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / 'app').mkdir()
-            installer = root / 'HuoxiaPeiyin-Setup-0.1.5.exe'
+            installer = root / 'LOMVoiceCloud-Setup-0.1.5.exe'
             installer.write_bytes(b'exe')
             with self.assertRaisesRegex(
                     updater.UpdateError, 'SHA256'):
@@ -206,7 +206,7 @@ class UpdaterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / 'app').mkdir()
-            patch = root / 'HuoxiaPeiyin-Patch-0.8.0-to-0.8.1.zip'
+            patch = root / 'LOMVoiceCloud-Patch-0.8.0-to-0.8.1.zip'
             patch.write_bytes(b'patch')
             result = updater.launch_incremental_update(
                 patch, root, os.getpid(), '0.8.0', '0.8.1')
@@ -225,19 +225,24 @@ class UpdaterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             for index in range(4):
+                prefix = 'HuoxiaPeiyin' if index < 2 else 'LOMVoiceCloud'
                 path = root / (
-                    'HuoxiaPeiyin-Setup-0.1.%d.exe' % index)
+                    '%s-Setup-0.1.%d.exe' % (prefix, index))
                 path.write_bytes(b'exe')
                 os.utime(path, (1000 + index, 1000 + index))
-            partial = root / 'HuoxiaPeiyin-Setup-0.1.9.exe.part'
-            partial.write_bytes(b'part')
+            partials = [
+                root / 'HuoxiaPeiyin-Setup-0.1.8.exe.part',
+                root / 'LOMVoiceCloud-Setup-0.1.9.exe.part',
+            ]
+            for partial in partials:
+                partial.write_bytes(b'part')
             updater.cleanup_old_installers(root, keep=2)
             names = sorted(path.name for path in root.glob('*.exe'))
             self.assertEqual(names, [
-                'HuoxiaPeiyin-Setup-0.1.2.exe',
-                'HuoxiaPeiyin-Setup-0.1.3.exe',
+                'LOMVoiceCloud-Setup-0.1.2.exe',
+                'LOMVoiceCloud-Setup-0.1.3.exe',
             ])
-            self.assertFalse(partial.exists())
+            self.assertTrue(all(not path.exists() for path in partials))
 
 
 if __name__ == '__main__':

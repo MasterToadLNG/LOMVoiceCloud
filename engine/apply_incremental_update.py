@@ -262,6 +262,15 @@ def _launch(launcher):
         creationflags=flags)
 
 
+def _launcher_path(install_root):
+    install_root = Path(install_root)
+    for name in ('LOMVoiceCloud.exe', '启动器.exe'):
+        candidate = install_root / name
+        if candidate.is_file():
+            return candidate
+    return install_root / 'LOMVoiceCloud.exe'
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--patch', required=True)
@@ -272,7 +281,7 @@ def main():
     args = parser.parse_args()
     patch = Path(args.patch).resolve()
     install_root = Path(args.install_root).resolve()
-    launcher = install_root / '启动器.exe'
+    launcher = _launcher_path(install_root)
     try:
         wait_for_pid(args.pid)
         time.sleep(0.8)
@@ -290,6 +299,7 @@ def main():
         patch.unlink()
     except OSError:
         pass
+    launcher = _launcher_path(install_root)
     _launch(launcher)
     return 0
 

@@ -8,11 +8,14 @@ using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-namespace HuoxiaPeiyinSetup
+namespace LOMVoiceCloudSetup
 {
     internal static class Program
     {
-        private const string ProductName = "活侠传云端配音";
+        private const string ProductName = "LOMVoiceCloud";
+        private const string LegacyProductName = "活侠传云端配音";
+        private const string LauncherName = "LOMVoiceCloud.exe";
+        private const string LegacyLauncherName = "启动器.exe";
         private const string InstallKey =
             @"Software\Microsoft\Windows\CurrentVersion\Uninstall\HuoxiaPeiyin";
 
@@ -45,7 +48,7 @@ namespace HuoxiaPeiyinSetup
             string defaultDir = Path.Combine(
                 Environment.GetFolderPath(
                     Environment.SpecialFolder.LocalApplicationData),
-                "Programs", "HuoxiaPeiyin");
+                "Programs", "LOMVoiceCloud");
             string installDir = FindArgument(args, "/D=") ?? defaultDir;
             if (update)
             {
@@ -101,7 +104,7 @@ namespace HuoxiaPeiyinSetup
             string appDir = Path.Combine(targetDir, "app");
             string[] rootFiles = new[]
             {
-                "启动器.exe", "使用说明.txt", "product.json"
+                LauncherName, "使用说明.txt", "product.json"
             };
             string uninstaller = Path.Combine(
                 targetDir, "Uninstall.exe");
@@ -159,14 +162,6 @@ namespace HuoxiaPeiyinSetup
                     uninstaller, FileAttributes.Normal);
                 uninstallerTouched = true;
 
-                foreach (string obsolete in new[]
-                {
-                    "配置产品.cmd", "启动游戏.cmd", "启动UI.cmd",
-                    "启动UI.vbs", "启动配音.cmd"
-                })
-                {
-                    TryDeleteFile(Path.Combine(targetDir, obsolete));
-                }
                 CreateShortcut(
                     Path.Combine(
                         Environment.GetFolderPath(
@@ -183,6 +178,22 @@ namespace HuoxiaPeiyinSetup
                     TryDeleteFile(desktop);
                 RegisterUninstall(targetDir, version);
                 installed = true;
+                foreach (string obsolete in new[]
+                {
+                    LegacyLauncherName, "配置产品.cmd", "启动游戏.cmd",
+                    "启动UI.cmd", "启动UI.vbs", "启动配音.cmd"
+                })
+                {
+                    TryDeleteFile(Path.Combine(targetDir, obsolete));
+                }
+                TryDeleteFile(Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder.Programs),
+                    LegacyProductName + ".lnk"));
+                TryDeleteFile(Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder.DesktopDirectory),
+                    LegacyProductName + ".lnk"));
             }
             catch (Exception installError)
             {
@@ -251,7 +262,7 @@ namespace HuoxiaPeiyinSetup
                 Path.Combine(
                     stagingDir, "app", "bepinex",
                     "BepInEx_win_x64_5.4.23.2.zip"),
-                Path.Combine(stagingDir, "启动器.exe"),
+                Path.Combine(stagingDir, LauncherName),
                 Path.Combine(stagingDir, "product.json"),
             };
             foreach (string path in required)
@@ -264,12 +275,22 @@ namespace HuoxiaPeiyinSetup
 
         private static void LaunchProduct(string targetDir)
         {
-            Process.Start(new ProcessStartInfo
+            foreach (string name in new[]
             {
-                FileName = Path.Combine(targetDir, "启动器.exe"),
-                WorkingDirectory = targetDir,
-                UseShellExecute = true
-            });
+                LauncherName, LegacyLauncherName
+            })
+            {
+                string launcher = Path.Combine(targetDir, name);
+                if (!File.Exists(launcher))
+                    continue;
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = launcher,
+                    WorkingDirectory = targetDir,
+                    UseShellExecute = true
+                });
+                return;
+            }
         }
 
         private static void TryDeleteFile(string path)
@@ -360,7 +381,7 @@ namespace HuoxiaPeiyinSetup
             Type shortcutType = shortcut.GetType();
             shortcutType.InvokeMember(
                 "TargetPath", BindingFlags.SetProperty, null, shortcut,
-                new object[] { Path.Combine(target, "启动器.exe") });
+                new object[] { Path.Combine(target, LauncherName) });
             shortcutType.InvokeMember(
                 "Arguments", BindingFlags.SetProperty, null, shortcut,
                 new object[] { string.Empty });
@@ -381,7 +402,7 @@ namespace HuoxiaPeiyinSetup
             {
                 key.SetValue("DisplayName", ProductName);
                 key.SetValue("DisplayVersion", version);
-                key.SetValue("Publisher", "HuoxiaPeiyin");
+                key.SetValue("Publisher", ProductName);
                 key.SetValue("InstallLocation", targetDir);
                 key.SetValue(
                     "DisplayIcon",
@@ -422,16 +443,22 @@ namespace HuoxiaPeiyinSetup
                 return;
             }
             Registry.CurrentUser.DeleteSubKeyTree(InstallKey, false);
-            string startMenu = Path.Combine(
-                Environment.GetFolderPath(
-                    Environment.SpecialFolder.Programs),
-                ProductName + ".lnk");
-            string desktop = Path.Combine(
-                Environment.GetFolderPath(
-                    Environment.SpecialFolder.DesktopDirectory),
-                ProductName + ".lnk");
-            if (File.Exists(startMenu)) File.Delete(startMenu);
-            if (File.Exists(desktop)) File.Delete(desktop);
+            foreach (string productName in new[]
+            {
+                ProductName, LegacyProductName
+            })
+            {
+                string startMenu = Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder.Programs),
+                    productName + ".lnk");
+                string desktop = Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder.DesktopDirectory),
+                    productName + ".lnk");
+                if (File.Exists(startMenu)) File.Delete(startMenu);
+                if (File.Exists(desktop)) File.Delete(desktop);
+            }
             ScheduleSelfDelete(targetDir);
         }
 
