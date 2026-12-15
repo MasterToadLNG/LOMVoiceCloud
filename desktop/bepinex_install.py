@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import sys
 import tempfile
@@ -29,6 +30,19 @@ REQUIRED_FILES = (
     'BepInEx/core/BepInEx.Preloader.dll',
     'BepInEx/core/0Harmony.dll',
 )
+BEPINEX5_REQUIRED_FILES = REQUIRED_FILES
+BEPINEX6_REQUIRED_FILES = (
+    'doorstop_config.ini',
+    'winhttp.dll',
+    'BepInEx/core/0Harmony.dll',
+    'BepInEx/core/BepInEx.Core.dll',
+    'BepInEx/core/BepInEx.Preloader.Core.dll',
+    'BepInEx/core/BepInEx.Unity.Mono.Preloader.dll',
+    'BepInEx/core/BepInEx.Unity.Mono.dll',
+)
+LOMASSISTANT_PLUGIN = 'BepInEx/plugins/LOMAssistant/LOMAssistant.dll'
+DOORSTOP_TARGET = re.compile(
+    r'(?im)^\s*target_assembly\s*=\s*(.*?)\s*$')
 ROOT_INSTALL_FILES = {
     '.doorstop_version',
     'doorstop_config.ini',
@@ -166,18 +180,80 @@ def _bundle_match(game_dir, entries):
     return bool(expected)
 
 
+def _doorstop_target(game_dir):
+    path = Path(game_dir) / 'doorstop_config.ini'
+    try:
+        text = path.read_text(encoding='utf-8-sig', errors='replace')
+    except OSError:
+        return ''
+    match = DOORSTOP_TARGET.search(text)
+    if not match:
+        return ''
+    return match.group(1).strip().strip('"').strip("'").replace('\\', '/')
+
+
+def detect_runtime(game_dir):
+    """Detect the active BepInEx generation without modifying game files."""
+    game_dir = Path(game_dir)
+    target = _doorstop_target(game_dir)
+    target_lower = target.casefold().lstrip('./')
+    core = game_dir / 'BepInEx' / 'core'
+    has_bepinex6_marker = any(
+        (core / name).is_file()
+        for name in (
+            'BepInEx.Core.dll',
+            'BepInEx.Preloader.Core.dll',
+            'BepInEx.Unity.Mono.Preloader.dll',
+            'BepInEx.Unity.Mono.dll',
+        ))
+    has_bepinex5_marker = any(
+        (core / name).is_file()
+        for name in ('BepInEx.dll', 'BepInEx.Preloader.dll'))
+    if ('bepinex.unity.mono.preloader.dll' in target_lower
+            or has_bepinex6_marker):
+        runtime_kind = 'bepinex6'
+        required = BEPINEX6_REQUIRED_FILES
+    elif ('bepinex/core/bepinex.preloader.dll' in target_lower
+          or has_bepinex5_marker):
+        runtime_kind = 'bepinex5'
+        required = BEPINEX5_REQUIRED_FILES
+    elif target_lower or (game_dir / 'winhttp.dll').is_file():
+        runtime_kind = 'unknown'
+        required = ('doorstop_config.ini', 'winhttp.dll')
+    else:
+        runtime_kind = 'none'
+        required = BEPINEX5_REQUIRED_FILES
+    missing = [
+        relative for relative in required
+        if not (game_dir / _safe_relative(relative)).is_file()
+    ]
+    complete = runtime_kind in ('bepinex5', 'bepinex6') and not missing
+    lomassistant_detected = (
+        game_dir / _safe_relative(LOMASSISTANT_PLUGIN)).is_file()
+    plugin_supported = bool(
+        complete and (
+            runtime_kind == 'bepinex5'
+            or (runtime_kind == 'bepinex6' and lomassistant_detected)))
+    return {
+        'game_dir': str(game_dir),
+        'runtime_kind': runtime_kind,
+        'target_assembly': target,
+        'complete': complete,
+        'missing': missing,
+        'lomassistant_detected': lomassistant_detected,
+        'plugin_supported': plugin_supported,
+    }
+
+
 def inspect_runtime(app_root, game_dir):
     game_dir = Path(game_dir)
     package = package_path(app_root)
-    missing = [
-        relative for relative in REQUIRED_FILES
-        if not (game_dir / _safe_relative(relative)).is_file()
-    ]
-    complete = not missing
+    detected = detect_runtime(game_dir)
+    complete = detected['complete']
     bundle_match = False
     package_ready = package.is_file()
     package_error = ''
-    if complete and package_ready:
+    if complete and package_ready and detected['runtime_kind'] == 'bepinex5':
         try:
             with zipfile.ZipFile(package) as archive:
                 bundle_match = _bundle_match(
@@ -185,26 +261,35 @@ def inspect_runtime(app_root, game_dir):
         except Exception as exc:
             package_error = str(exc)
     return {
+        **detected,
         'game_dir': str(game_dir),
         'package_path': str(package),
         'package_available': package_ready,
         'package_error': package_error,
-        'complete': complete,
-        'missing': missing,
         'bundle_match': bundle_match,
     }
 
 
-def _new_game_entry(game_dir):
+def _new_game_entry(game_dir, runtime=None):
     game_dir = Path(game_dir).resolve()
+    runtime = runtime or detect_runtime(game_dir)
     plugin_dir = game_dir / 'BepInEx' / 'plugins'
+    runtime_kind = runtime.get('runtime_kind') or 'bepinex5'
+    version = (
+        BEPINEX_VERSION if runtime_kind == 'bepinex5'
+        else ('bepinex6' if runtime_kind == 'bepinex6' else ''))
     return {
         'game_path': str(game_dir),
         'registered_at': int(time.time()),
-        'bepinex_version': BEPINEX_VERSION,
+        'bepinex_version': version,
+        'runtime_kind': runtime_kind,
+        'managed_runtime': False,
         'bepinex_preexisting': any(
             (game_dir / _safe_relative(relative)).is_file()
-            for relative in REQUIRED_FILES),
+            for relative in (
+                BEPINEX6_REQUIRED_FILES
+                if runtime_kind == 'bepinex6'
+                else BEPINEX5_REQUIRED_FILES)),
         'plugin_dir_created': not plugin_dir.is_dir(),
         'entries': [],
         'created_dirs': [],
@@ -214,9 +299,19 @@ def _new_game_entry(game_dir):
 def register_game(game_dir, user_root):
     data = _load_manifest(user_root)
     key = game_key(game_dir)
+    runtime = detect_runtime(game_dir)
     if key not in data['games']:
-        data['games'][key] = _new_game_entry(game_dir)
+        data['games'][key] = _new_game_entry(game_dir, runtime)
         _save_manifest(user_root, data)
+    elif runtime.get('runtime_kind') == 'bepinex6':
+        entry = data['games'][key]
+        if (entry.get('runtime_kind') != 'bepinex6'
+                or entry.get('bepinex_version') != 'bepinex6'
+                or entry.get('managed_runtime')):
+            entry['runtime_kind'] = 'bepinex6'
+            entry['bepinex_version'] = 'bepinex6'
+            entry['managed_runtime'] = False
+            _save_manifest(user_root, data)
     return data['games'][key]
 
 
@@ -266,10 +361,16 @@ def install_runtime(app_root, game_dir, user_root):
     game_dir = Path(game_dir).resolve()
     if not (game_dir / 'Mortal.exe').is_file():
         raise BepInExInstallError('游戏目录无效：%s' % game_dir)
+    current_runtime = detect_runtime(game_dir)
+    if current_runtime.get('runtime_kind') == 'bepinex6':
+        raise BepInExInstallError(
+            '检测到 BepInEx 6。为避免破坏 LOMAssistant，'
+            '产品不会覆盖或降级为 BepInEx 5。')
     entries = _verify_package(package_path(app_root))
     data = _load_manifest(user_root)
     key = game_key(game_dir)
-    entry = data['games'].get(key) or _new_game_entry(game_dir)
+    entry = data['games'].get(key) or _new_game_entry(
+        game_dir, current_runtime)
     by_path = {
         item.get('path'): item
         for item in entry.get('entries', [])
@@ -344,6 +445,8 @@ def install_runtime(app_root, game_dir, user_root):
         by_path.values(), key=lambda item: item.get('path', ''))
     entry['created_dirs'] = created_dirs
     entry['bepinex_version'] = BEPINEX_VERSION
+    entry['runtime_kind'] = 'bepinex5'
+    entry['managed_runtime'] = True
     entry['updated_at'] = int(time.time())
     data['games'][key] = entry
     _save_manifest(user_root, data)
@@ -375,27 +478,31 @@ def uninstall_game(game_dir, user_root):
     data = _load_manifest(user_root)
     key = game_key(game_dir)
     entry = data['games'].get(key)
+    runtime = detect_runtime(game_dir)
+    preserve_bepinex6 = runtime.get('runtime_kind') == 'bepinex6'
     if entry and game_dir.is_dir():
-        for item in reversed(entry.get('entries') or []):
-            relative = _safe_relative(item.get('path'))
-            target = game_dir / relative
-            if item.get('state') == 'created':
-                if target.exists():
-                    target.unlink()
-            elif item.get('state') == 'replaced':
-                backup = Path(item.get('backup') or '')
-                if not backup.is_file():
-                    raise BepInExInstallError(
-                        '备份缺失，无法恢复：%s' % relative.as_posix())
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(backup), str(target))
+        if not preserve_bepinex6:
+            for item in reversed(entry.get('entries') or []):
+                relative = _safe_relative(item.get('path'))
+                target = game_dir / relative
+                if item.get('state') == 'created':
+                    if target.exists():
+                        target.unlink()
+                elif item.get('state') == 'replaced':
+                    backup = Path(item.get('backup') or '')
+                    if not backup.is_file():
+                        raise BepInExInstallError(
+                            '备份缺失，无法恢复：%s' % relative.as_posix())
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(str(backup), str(target))
         plugin_dir = game_dir / 'BepInEx' / 'plugins'
         _remove_plugin_files(game_dir)
-        for relative in reversed(entry.get('created_dirs') or []):
-            _remove_empty(game_dir / _safe_relative(relative))
-        if entry.get('plugin_dir_created'):
-            _remove_empty(plugin_dir)
-        _remove_empty(game_dir / 'BepInEx')
+        if not preserve_bepinex6:
+            for relative in reversed(entry.get('created_dirs') or []):
+                _remove_empty(game_dir / _safe_relative(relative))
+            if entry.get('plugin_dir_created'):
+                _remove_empty(plugin_dir)
+            _remove_empty(game_dir / 'BepInEx')
         backup_root = Path(user_root) / BACKUP_DIR_NAME / key
         if backup_root.is_dir():
             shutil.rmtree(str(backup_root))
