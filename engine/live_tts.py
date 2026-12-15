@@ -60,6 +60,8 @@ import audio_effects
 import credit_meter
 import user_credit_meter
 import console_style
+import local_regenerate
+import playback_control
 import single_instance
 from gateway_engine import (
     GatewayEngine,
@@ -75,6 +77,7 @@ from remote_planner import RemotePlanner
 ROOT = str(runtime_paths.static_root())
 DATA = str(runtime_paths.static_data_dir())
 AUDIO = str(runtime_paths.audio_dir())
+AUDIO_REGENERATED = str(runtime_paths.user_data_dir() / 'audio_regenerated')
 LINES = str(runtime_paths.runtime_file('lines.jsonl'))
 BATTLE_PLAN = str(runtime_paths.runtime_file('battle_plan.jsonl'))
 VOICE = str(runtime_paths.voice_dir())
@@ -1945,6 +1948,21 @@ def main():
 
     q = queue.Queue(maxsize=2)
     cancel = threading.Event()
+    playback_interrupt = threading.Event()
+
+    class _PlaybackCancel:
+        def is_set(self):
+            return cancel.is_set() or playback_interrupt.is_set()
+
+    playback_cancel = _PlaybackCancel()
+    arrival_seq = {'n': 0}
+    playback_lock = threading.Lock()
+    control_enabled = playback_control.control_enabled()
+    current_line_lock = threading.Lock()
+    current_line_holder = {'snapshot': None, 'next_id': 1}
+    control_q = queue.Queue()
+    regenerate_q = queue.Queue()
+    feedback_q = queue.Queue()
     size0 = os.path.getsize(LINES) if os.path.exists(LINES) else 0
     replay_last = bool(size0 and not args.no_start_last)
     pos = last_jsonl_offset(LINES) if replay_last else size0
@@ -1954,6 +1972,83 @@ def main():
         'reuse': 0, 'skip': 0,
     }
     free_playback_once = free_interaction.PlaybackOnce()
+
+    def publish_current_line(plan, cleaned, speaker, cache_spk, oid,
+                             art_obj, face, inner_thought, effect, source,
+                             duration, meta, event_seq=0):
+        with current_line_lock:
+            snapshot_id = int(current_line_holder['next_id'])
+            current_line_holder['next_id'] = snapshot_id + 1
+        spec = dict(plan.spec or {})
+        info = plan.info or {}
+        snapshot = {
+            'id': snapshot_id,
+            'event_seq': int(event_seq or 0),
+            'text': str(cleaned or ''),
+            'speech_text': str(plan.speech_text or ''),
+            'lookup_text': str(plan.lookup_text or ''),
+            'speaker': str(speaker or ''),
+            'cache_spk': str(cache_spk or ''),
+            'oid': str(plan.oid or oid or ''),
+            'art_id': str(art_obj or ''),
+            'face': str(face or ''),
+            'script': str(state.get('script') or ''),
+            'line_index': int(state.get('idx') or -1),
+            'inner_thought': bool(inner_thought),
+            'provider': str(plan.provider or ''),
+            'voice_id': str(plan.voice_id or ''),
+            'voice_slot': str(info.get('cloud_slot') or ''),
+            'voice_name': str(info.get('speaker') or cache_spk or ''),
+            'design': str(info.get('design') or ''),
+            'style': str(plan.style or ''),
+            'spec': spec,
+            'instruction': str(plan.instruction or ''),
+            'settings': dict(plan.settings or {}),
+            'generation_tag': str(plan.generation_tag or ''),
+            'prompt_policy_version': str(
+                plan.prompt_policy_version or 'p2'),
+            'cache_identity': str(plan.cache_identity or ''),
+            'cache_key': str(plan.cache_key or ''),
+            'performance_mode': str(plan.performance_mode or ''),
+            'features': list(plan.features or ()),
+            'components': [
+                {'kind': str(component.kind), 'text': str(component.text)}
+                for component in (plan.components or ())
+            ],
+            'truncated': bool(plan.truncated),
+            'raw_length': int(plan.raw_length or 0),
+            'line_override_id': prompt_override_id(plan),
+            'profile_source': profile_source(oid),
+            'playback_effect': (
+                dict(effect) if isinstance(effect, dict) else {}),
+            'source': str(source or ''),
+            'duration': float(duration or 0.0),
+            'estimated_credits': float(
+                credit_meter.credits_for_text(plan.speech_text or '')),
+            'chunk_count': len(split_tts_chunks(plan.speech_text or '')),
+            'meta': dict(meta or {}),
+            'take_revision': int(
+                (meta or {}).get('local_take_revision') or 0),
+            'can_regenerate_personal': bool(
+                plan.provider == 'user' and user_engine is not None),
+            'created_at': time.time(),
+        }
+        with current_line_lock:
+            current_line_holder['snapshot'] = snapshot
+        playback_control.emit_event(
+            'current_line', enabled=control_enabled,
+            **playback_control.public_line_event(snapshot))
+        return snapshot
+
+    def play_wave(arr):
+        if (not player or cancel.is_set() or playback_interrupt.is_set()
+                or arr is None or not len(arr)):
+            return False
+        with playback_lock:
+            if cancel.is_set() or playback_interrupt.is_set():
+                return False
+            return player.play(
+                fade(arr, FADE_MS, eng.sr), playback_cancel)
 
     def skip_combat_talk(scene_name, text, art=''):
         if not combat_filter.should_skip_combat_talk(
@@ -2091,9 +2186,10 @@ def main():
             if item is None:
                 break
             cancel.clear()
+            playback_interrupt.clear()
             speaker, text, t_emit, face, scene_name, art_obj, prev_spk, prev_text, \
                 scene_spk, scene_oid, scene_text, scene_confidence, inner_thought, \
-                prefetch_hint = item
+                prefetch_hint, event_seq = item
             cleaned = clean_text(text)
             large_text = audio_effects.has_large_text_tag(text)
             small_text = audio_effects.has_small_text_tag(text)
@@ -2251,6 +2347,12 @@ def main():
                     art_id=art_obj or '',
                     portrait_profiles=portrait_effect_profiles,
                     large_text=large_text)
+                publish_current_line(
+                    plan, cleaned, speaker, cache_spk, oid, art_obj,
+                    face, inner_thought, effect,
+                    ('user-cache' if user_cache_hit else 'local-cache'),
+                    meta.get('dur') or 0.0, meta,
+                    event_seq=event_seq)
                 fx = (' [音效=%s]' % audio_effects.profile_name(effect)) if effect else ''
                 if args.verbose:
                     print('[%s] %s %s%s %s %s %s  ♪ %.1fs'
@@ -2268,7 +2370,7 @@ def main():
                             data.astype(np.float32), eng.sr, effect, text=cleaned)
                         data = audio_effects.apply_output_gain(
                             data, runtime_paths.playback_volume_percent())
-                        player.play(fade(data.astype(np.float32), FADE_MS, eng.sr), cancel)
+                        play_wave(data.astype(np.float32))
                     except Exception as e:
                         print('  [缓存播放失败] %s: %s' % (cleaned[:12], str(e)[:60]), flush=True)
                 try:
@@ -2558,16 +2660,25 @@ def main():
                 except Exception:
                     pass
 
+            stored_hit = bank.get_key(cache_key)
+            current_meta = stored_hit[1] if stored_hit else {}
             effect = playback_effect_for_plan(
                 plan, effect_profiles, line_effect_profiles, oid,
                 inner_thought=inner_thought,
                 art_id=art_obj or '',
                 portrait_profiles=portrait_effect_profiles,
                 large_text=large_text)
-            fx = (' [音效=%s]' % audio_effects.profile_name(effect)) if effect else ''
             cloud_status = (
                 reused_claim_status if reused_claim
                 else gateway_cache_status)
+            current_source = (
+                'user-voice' if is_user_voice else
+                ('gateway-cache' if cloud_status == 'hit' else 'cloud'))
+            publish_current_line(
+                plan, cleaned, speaker, cache_spk, oid, art_obj,
+                face, inner_thought, effect, current_source, dur,
+                current_meta, event_seq=event_seq)
+            fx = (' [音效=%s]' % audio_effects.profile_name(effect)) if effect else ''
             if is_user_voice or cloud_status == 'user':
                 cloud_label = '用户音色'
             elif cloud_status == 'hit':
@@ -2587,7 +2698,7 @@ def main():
                         arr, eng.sr, effect, text=cleaned)
                     play_arr = audio_effects.apply_output_gain(
                         play_arr, runtime_paths.playback_volume_percent())
-                    player.play(fade(play_arr, FADE_MS, eng.sr), cancel)
+                    play_wave(play_arr)
                 except Exception as e:
                     print('  [播放失败] %s: %s'
                           % (cleaned[:12], str(e)[:60]), flush=True)
@@ -2647,6 +2758,391 @@ def main():
                 except Exception:
                     pass
 
+    def snapshot_for_command(snapshot_id):
+        with current_line_lock:
+            snapshot = current_line_holder.get('snapshot')
+            if not snapshot:
+                return None
+            if snapshot_id and int(snapshot.get('id') or 0) != int(snapshot_id):
+                return None
+            return dict(snapshot)
+
+    def acquire_regeneration_claim(key):
+        deadline = time.time() + 45.0
+        while time.time() < deadline:
+            with generation_claims_lock:
+                existing = generation_claims.get(key)
+                if existing is None or existing.get('event').is_set():
+                    if existing is not None:
+                        generation_claims.pop(key, None)
+                    claim = {
+                        'event': threading.Event(),
+                        'result': None,
+                        'error': None,
+                        'cache_status': '',
+                        'owner': True,
+                        'finished_at': 0.0,
+                    }
+                    generation_claims[key] = claim
+                    return claim
+            existing.get('event').wait(min(0.5, max(0.0, deadline - time.time())))
+        return None
+
+    def synthesize_snapshot(snapshot):
+        chunks = split_tts_chunks(snapshot.get('speech_text') or '')
+        last_error = None
+        for attempt in range(4):
+            try:
+                with realtime_slots:
+                    if len(chunks) > 1:
+                        arr = eng.synth_chunked(
+                            snapshot['speech_text'],
+                            instruction=snapshot.get('instruction') or None,
+                            voice_id=snapshot['voice_id'],
+                            voice_settings=snapshot.get('settings') or {},
+                            identity=snapshot.get('cache_identity') or '',
+                            style=snapshot.get('style') or '',
+                            prompt_policy_version=(
+                                snapshot.get('prompt_policy_version') or 'p2'))
+                    else:
+                        pieces = []
+                        for piece in eng.synth_stream(
+                                snapshot['speech_text'],
+                                instruction=snapshot.get('instruction') or None,
+                                voice_id=snapshot['voice_id'],
+                                voice_settings=snapshot.get('settings') or {},
+                                identity=snapshot.get('cache_identity') or '',
+                                style=snapshot.get('style') or '',
+                                prompt_policy_version=(
+                                    snapshot.get('prompt_policy_version')
+                                    or 'p2')):
+                            pieces.append(piece)
+                        arr = np.concatenate(pieces) if pieces else None
+                if arr is None or not len(arr):
+                    raise RuntimeError('生成结果为空')
+                return arr, len(chunks)
+            except Exception as exc:
+                last_error = exc
+                history_id = eng.history_item_id_from_error(exc)
+                if history_id:
+                    if len(chunks) > 1:
+                        raise
+                    recover = getattr(
+                        user_engine, 'recover_history_audio', None)
+                    recovered = (
+                        recover(history_id, max_wait=5.0)
+                        if recover else None)
+                    if recovered is not None:
+                        return recovered, len(chunks)
+                    raise
+                if is_transient_cloud_error(exc) and attempt < 3:
+                    delay = cloud_retry_delay(
+                        exc, attempt, base=1.2, cap=6.0)
+                    time.sleep(delay)
+                    continue
+                raise
+        raise last_error or RuntimeError('重新生成失败')
+
+    def regenerate_loop():
+        while True:
+            cmd = regenerate_q.get()
+            command_id = str(cmd.get('id') or '')
+            snapshot = snapshot_for_command(
+                int(cmd.get('snapshot_id') or 0))
+            if not snapshot:
+                playback_control.emit_event(
+                    'regenerate_error', enabled=control_enabled,
+                    command_id=command_id,
+                    message='当前台词已经变化，请重新点击。')
+                continue
+            if snapshot.get('provider') != 'user' or user_engine is None:
+                playback_control.emit_event(
+                    'regenerate_error', enabled=control_enabled,
+                    command_id=command_id,
+                    message='只有使用个人音色的当前台词可以在本机重新生成。')
+                continue
+            key = str(snapshot.get('cache_key') or '')
+            if not key:
+                playback_control.emit_event(
+                    'regenerate_error', enabled=control_enabled,
+                    command_id=command_id, message='当前台词缺少缓存身份。')
+                continue
+            playback_control.emit_event(
+                'regenerate_started', enabled=control_enabled,
+                command_id=command_id, snapshot_id=snapshot['id'])
+            # Stop the old local playback without cancelling a different
+            # realtime generation that may already be running in worker().
+            playback_interrupt.set()
+            claim = acquire_regeneration_claim(key)
+            if claim is None:
+                playback_control.emit_event(
+                    'regenerate_error', enabled=control_enabled,
+                    command_id=command_id,
+                    message='当前台词仍在生成，请稍后再试。')
+                continue
+            claim_published = False
+            try:
+                arr, chunk_count = synthesize_snapshot(snapshot)
+                if len(arr) < int(eng.sr * MIN_AUDIO_SECONDS):
+                    raise RuntimeError('生成音频过短')
+                existing = bank.get_key(key)
+                existing_meta = existing[1] if existing else dict(
+                    snapshot.get('meta') or {})
+                filename = (
+                    existing_meta.get('f')
+                    or readable_filename(
+                        snapshot.get('voice_name')
+                        or snapshot.get('cache_spk'),
+                        snapshot.get('text') or '',
+                        key))
+                local_regenerate.replace_audio_file(
+                    AUDIO, AUDIO_REGENERATED, filename,
+                    arr, eng.sr, key=key)
+                new_revision = local_regenerate.next_take_revision(
+                    existing_meta)
+                dur = len(arr) / float(eng.sr)
+                spec = snapshot.get('spec') or {}
+                extra = dict(snapshot.get('meta') or {})
+                for base_field in ('k', 'f', 'spk', 'dur', 't', 's'):
+                    extra.pop(base_field, None)
+                extra.update({
+                    'eng': 'breeze',
+                    'cache_origin': 'user',
+                    'emo': spec.get('emotion'),
+                    'chunks': chunk_count,
+                    'chunk_pause_version': (
+                        CHUNK_PAUSE_VERSION if chunk_count > 1 else 0),
+                    'performance_mode': snapshot.get('performance_mode') or '',
+                    'generation_tag': snapshot.get('generation_tag') or '',
+                    'model_id': eng.model,
+                    'language_code': eng.language,
+                    'rt': 1,
+                    'engine': 'cloud',
+                    'ref': snapshot.get('voice_id') or '',
+                    'oid': snapshot.get('oid') or '',
+                    'art': snapshot.get('art_id') or '',
+                    'voice_slot': snapshot.get('voice_slot') or '',
+                    'voice_name': snapshot.get('voice_name') or '',
+                    'prompt_features': list(snapshot.get('features') or []),
+                    'prompt_components': list(
+                        snapshot.get('components') or []),
+                    'prompt_truncated': bool(snapshot.get('truncated')),
+                    'prompt_raw_length': int(snapshot.get('raw_length') or 0),
+                    'emotion': spec.get('emotion'),
+                    'intensity': spec.get('intensity'),
+                    'face': snapshot.get('face') or '',
+                    'profile_source': snapshot.get('profile_source') or '',
+                    'line_override_id': (
+                        snapshot.get('line_override_id') or ''),
+                    'prompt_policy_version': (
+                        snapshot.get('prompt_policy_version') or 'p2'),
+                    'local_take_revision': new_revision,
+                    'regenerated_at': time.time(),
+                })
+                bank.add_key(
+                    key, snapshot.get('cache_spk') or '',
+                    snapshot.get('lookup_text') or '',
+                    filename, dur, extra=extra,
+                    style=snapshot.get('style') or '')
+                stored = bank.get_key(key)
+                new_meta = stored[1] if stored else extra
+                recent_audio.pop(key, None)
+                recent_audio.set(key, (stored[0] if stored else
+                                       os.path.join(AUDIO, filename),
+                                       new_meta))
+                finish_generation(
+                    claim, result=arr, cache_status='user')
+                claim_published = True
+                with generation_claims_lock:
+                    if generation_claims.get(key) is claim:
+                        generation_claims.pop(key, None)
+                usage = {
+                    'units': 0, 'credits': 0.0,
+                    'source': 'user-regenerate', 'key': key,
+                    'duration': dur,
+                }
+                if user_meter is not None:
+                    usage = user_meter.record_generation(
+                        snapshot.get('speech_text') or '',
+                        source='regenerate', key=key, duration=dur)
+                    user_meter.write_status(active=True)
+                    refresh_user_balance_async()
+                with current_line_lock:
+                    live_snapshot = current_line_holder.get('snapshot')
+                    still_current = bool(
+                        live_snapshot
+                        and int(live_snapshot.get('id') or 0)
+                        == int(snapshot.get('id') or 0))
+                    if still_current:
+                        updated = dict(live_snapshot)
+                        updated.update({
+                            'meta': new_meta,
+                            'take_revision': new_revision,
+                            'duration': dur,
+                            'source': 'user-regenerate',
+                            'estimated_credits': float(
+                                credit_meter.credits_for_text(
+                                    updated.get('speech_text') or '')),
+                        })
+                        current_line_holder['snapshot'] = updated
+                if still_current:
+                    playback_control.emit_event(
+                        'current_line', enabled=control_enabled,
+                        **playback_control.public_line_event(updated))
+                played = False
+                if player and still_current:
+                    effect = snapshot.get('playback_effect') or {}
+                    try:
+                        play_arr = audio_effects.process_for_playback(
+                            arr, eng.sr, effect,
+                            text=snapshot.get('text') or '')
+                        play_arr = audio_effects.apply_output_gain(
+                            play_arr,
+                            runtime_paths.playback_volume_percent())
+                        with playback_lock:
+                            with current_line_lock:
+                                live_now = current_line_holder.get('snapshot')
+                                same_now = bool(
+                                    live_now
+                                    and int(live_now.get('id') or 0)
+                                    == int(snapshot.get('id') or 0))
+                            if (same_now and q.empty()
+                                    and int(snapshot.get('event_seq') or 0)
+                                    == int(arrival_seq['n'])):
+                                playback_interrupt.clear()
+                                played = bool(player.play(
+                                    fade(play_arr, FADE_MS, eng.sr),
+                                    playback_cancel))
+                    except Exception as exc:
+                        print('  [重新生成播放失败] %s'
+                              % str(exc)[:80], flush=True)
+                try:
+                    render_log.log(
+                        src='user-regenerate',
+                        cache_origin='user', cache_location='local',
+                        cache_path='user',
+                        gateway_cache_status='not-requested',
+                        key=key, spk=snapshot.get('cache_spk') or '',
+                        oid=snapshot.get('oid') or '',
+                        ref=snapshot.get('voice_id') or '',
+                        design=snapshot.get('design') or '',
+                        instr=snapshot.get('instruction') or '',
+                        dur=round(dur, 2),
+                        text=(snapshot.get('text') or '')[:120],
+                        script=snapshot.get('script') or '',
+                        line_index=int(snapshot.get('line_index') or -1),
+                        art=snapshot.get('art_id') or '',
+                        voice_slot=snapshot.get('voice_slot') or '',
+                        voice_name=snapshot.get('voice_name') or '',
+                        generation_tag=snapshot.get('generation_tag') or '',
+                        billable_units=usage.get('units', 0),
+                        credits=usage.get('credits', 0.0),
+                        credit_source='user',
+                        prompt_features=list(snapshot.get('features') or []),
+                        prompt_components=list(
+                            snapshot.get('components') or []),
+                        prompt_truncated=bool(snapshot.get('truncated')),
+                        prompt_raw_length=int(
+                            snapshot.get('raw_length') or 0),
+                        emotion=spec.get('emotion'),
+                        intensity=spec.get('intensity'),
+                        face=snapshot.get('face') or '',
+                        profile_source=snapshot.get('profile_source') or '',
+                        line_override_id=(
+                            snapshot.get('line_override_id') or ''),
+                        prompt_policy_version=(
+                            snapshot.get('prompt_policy_version') or 'p2'))
+                except Exception:
+                    pass
+                print('  [重新生成] 已更新个人音色：%s（%.1fs）'
+                      % ((snapshot.get('text') or '')[:18], dur), flush=True)
+                if user_meter is not None:
+                    print_user_credit_generation(usage)
+                playback_control.emit_event(
+                    'regenerate_done', enabled=control_enabled,
+                    command_id=command_id,
+                    snapshot_id=snapshot['id'],
+                    take_revision=new_revision,
+                    duration=round(dur, 2),
+                    credits=float(usage.get('credits') or 0.0),
+                    played=played,
+                    stale=not still_current)
+            except Exception as exc:
+                if not claim_published:
+                    finish_generation(claim, error=exc)
+                    with generation_claims_lock:
+                        if generation_claims.get(key) is claim:
+                            generation_claims.pop(key, None)
+                print('  [重新生成失败] %s'
+                      % cloud_error_summary(exc), flush=True)
+                playback_control.emit_event(
+                    'regenerate_error', enabled=control_enabled,
+                    command_id=command_id,
+                    message=cloud_error_summary(exc))
+
+    def feedback_loop():
+        while True:
+            cmd = feedback_q.get()
+            command_id = str(cmd.get('id') or '')
+            snapshot = snapshot_for_command(
+                int(cmd.get('snapshot_id') or 0))
+            try:
+                if not snapshot:
+                    raise RuntimeError('当前台词已经变化，请重新标记。')
+                if gateway_eng is None:
+                    raise RuntimeError('当前未连接云端服务，无法提交问题标记。')
+                payload = playback_control.build_problem_report_payload(
+                    snapshot, cmd.get('reason'), cmd.get('note') or '')
+                result = gateway_eng.report_problem(payload)
+                playback_control.emit_event(
+                    'feedback_done', enabled=control_enabled,
+                    command_id=command_id,
+                    snapshot_id=int(snapshot.get('id') or 0),
+                    duplicate=bool((result or {}).get('duplicate')))
+                print('  [问题标记] 已提交：%s'
+                      % line_feedback_label(cmd.get('reason')), flush=True)
+            except Exception as exc:
+                message = str(exc)[:160]
+                print('  [问题标记失败] %s' % message, flush=True)
+                playback_control.emit_event(
+                    'feedback_error', enabled=control_enabled,
+                    command_id=command_id, message=message)
+
+    def line_feedback_label(reason):
+        import line_feedback
+        return line_feedback.REASON_LABELS.get(
+            str(reason or ''), str(reason or ''))
+
+    def read_control_stdin():
+        try:
+            for raw in sys.stdin:
+                command = playback_control.parse_command(raw)
+                if command:
+                    control_q.put(command)
+        except Exception:
+            pass
+
+    def dispatch_controls():
+        while True:
+            try:
+                command = control_q.get_nowait()
+            except queue.Empty:
+                return
+            if command.get('action') == 'regenerate_current':
+                regenerate_q.put(command)
+            elif command.get('action') == 'report_problem':
+                feedback_q.put(command)
+
+    if control_enabled:
+        threading.Thread(
+            target=read_control_stdin, daemon=True).start()
+        threading.Thread(
+            target=regenerate_loop, daemon=True).start()
+        threading.Thread(
+            target=feedback_loop, daemon=True).start()
+        playback_control.emit_event(
+            'control_ready', enabled=True,
+            capabilities=['regenerate_current', 'report_problem'])
     threading.Thread(target=worker, daemon=True).start()
     if args.prefetch > 0:
         ensure_prefetch_workers(min(pf_max_workers,
@@ -2664,6 +3160,7 @@ def main():
 
     try:
         while True:
+            dispatch_controls()
             if os.path.exists(LINES):
                 size = os.path.getsize(LINES)
                 # 文件被删除/重建后变小：重置读取位置，否则永远读不到新内容
@@ -2930,11 +3427,12 @@ def main():
                                     confirmed_events=future_events,
                                     allow_unconfirmed=True)
 
+                        arrival_seq['n'] += 1
                         q.put((spk, txt, eo.get('t', 0) / 1000.0, face,
                                scene_type, art_obj,
                                prev_spk, prev_text, scene_spk, scene_oid,
                                scene_text, scene_confidence, inner_thought,
-                               prefetch_hint))
+                               prefetch_hint, arrival_seq['n']))
                         state['last_event_speaker'] = spk
                         state['last_event_text'] = event_clean
 

@@ -3,6 +3,7 @@
 from collections import OrderedDict
 import hashlib
 import json
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -21,7 +22,10 @@ class RemotePlanner:
         self.strict = bool(strict)
         self._cache = OrderedDict()
         self._cache_lock = threading.Lock()
-        self._cache_ttl = 300.0
+        # Keep repeated identical events cheap while allowing an official
+        # maintenance take to reach running clients quickly.
+        self._cache_ttl = max(1.0, float(
+            os.environ.get('HUOXIA_PLAN_CACHE_TTL', '15')))
         self._cache_limit = 5000
 
     def _cache_key(self, payload):
