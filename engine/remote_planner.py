@@ -61,7 +61,8 @@ class RemotePlanner:
     def build(self, text, speaker, info, oid, art_id='', face=None,
               prev_spk='', prev_text='', free_player_desc=False,
               speech_text_source=None, lookup_text=None,
-              inner_thought=False, large_text=False, small_text=False):
+              inner_thought=False, large_text=False, small_text=False,
+              resolved_script='', resolved_index=-1):
         speech_source = (
             text if speech_text_source is None else speech_text_source)
         source_script_variant = text_normalizer.script_variant(speech_source)
@@ -78,6 +79,9 @@ class RemotePlanner:
             'inner_thought': bool(inner_thought),
             'large_text': bool(large_text),
             'small_text': bool(small_text),
+            'resolved_script': str(resolved_script or ''),
+            'resolved_index': (
+                -1 if resolved_index is None else int(resolved_index)),
             'speech_text_source': speech_text_source,
             'lookup_text': lookup_text,
             'script_variant': source_script_variant,
