@@ -74,12 +74,16 @@ def generation_tag(model_id='', language_code='', voice_settings=None,
     return hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]
 
 
-def make_key(identity, voice_id, text, style='', generation_tag=''):
+def make_key(identity, voice_id, text, style='', generation_tag='',
+             script_variant=''):
     style = style or ''
     if audio_quality.is_very_short_text(text) and SHORT_STYLE_TAG not in style:
         style = (style + '|' if style else '') + SHORT_STYLE_TAG
-    raw = '|'.join((KEY_VERSION, identity or '', voice_id or '',
-                    norm_text(text or ''), style, generation_tag or ''))
+    parts = [
+        KEY_VERSION, identity or '', voice_id or '',
+        norm_text(text or ''), style, generation_tag or '',
+    ]
+    raw = '|'.join(parts)
     return hashlib.sha1(raw.encode('utf-8')).hexdigest()[:16]
 
 

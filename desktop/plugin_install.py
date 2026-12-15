@@ -9,8 +9,9 @@ import subprocess
 
 
 PLUGIN_NAME = 'LomVoiceSpy.dll'
+PLUGIN_NAME_BEPINEX6 = 'LomVoiceSpy.BepInEx6.dll'
 PATH_FILE_NAME = 'LomVoiceSpy.path.txt'
-PLUGIN_VERSION = '0.1.5'
+PLUGIN_VERSION = '0.1.6'
 
 
 def _digest(path):
@@ -20,14 +21,25 @@ def _digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def install_plugin(app_root, game_dir, data_dir):
+def install_plugin(app_root, game_dir, data_dir, runtime_kind=''):
     app_root = Path(app_root).resolve()
     game_dir = Path(game_dir).resolve()
     data_dir = Path(data_dir).resolve()
     if not (game_dir / 'Mortal.exe').is_file():
         raise ValueError('游戏目录无效：%s' % game_dir)
 
-    source = app_root / 'plugin' / 'bin' / PLUGIN_NAME
+    if not runtime_kind:
+        try:
+            import bepinex_install
+            runtime_kind = bepinex_install.detect_runtime(
+                game_dir).get('runtime_kind') or ''
+        except Exception:
+            runtime_kind = ''
+    if runtime_kind == 'bepinex6':
+        source_name = PLUGIN_NAME_BEPINEX6
+    else:
+        source_name = PLUGIN_NAME
+    source = app_root / 'plugin' / 'bin' / source_name
     if not source.is_file():
         raise FileNotFoundError('产品插件不存在：%s' % source)
     target_dir = game_dir / 'BepInEx' / 'plugins'
@@ -54,6 +66,8 @@ def install_plugin(app_root, game_dir, data_dir):
         'data_dir': data_value,
         'copied': copied,
         'path_updated': path_updated,
+        'runtime_kind': runtime_kind or 'bepinex5',
+        'source_name': source_name,
     }
 
 

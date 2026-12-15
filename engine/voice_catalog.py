@@ -16,6 +16,10 @@ import re
 import unicodedata
 
 import runtime_paths
+try:
+    import text_normalizer
+except Exception:
+    text_normalizer = None
 
 ROOT = str(runtime_paths.static_root())
 VOICE = str(runtime_paths.voice_dir())
@@ -25,6 +29,8 @@ SLOT_PLAN = os.path.join(VOICE, 'voice_slots.json')
 
 def _norm(value):
     value = unicodedata.normalize('NFKC', str(value or '')).strip().lower()
+    if text_normalizer is not None:
+        value = text_normalizer.simplify(value)
     value = re.sub(r'[\s,，。.!！?？:：;；、]+$', '', value)
     return value
 
@@ -201,7 +207,7 @@ class VoiceCatalog:
 
     def _generic_for_name(self, name):
         """认不出时按字面性别归到通用声线（中文或英文 ID 都支持）。"""
-        text = str(name or '')
+        text = _norm(name)
         low = text.lower()
         if '弟子' in text:
             female = any(marker in text for marker in self.FEMALE_SECT_MARKERS)

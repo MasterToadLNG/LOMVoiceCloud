@@ -231,9 +231,7 @@ def detect_runtime(game_dir):
     lomassistant_detected = (
         game_dir / _safe_relative(LOMASSISTANT_PLUGIN)).is_file()
     plugin_supported = bool(
-        complete and (
-            runtime_kind == 'bepinex5'
-            or (runtime_kind == 'bepinex6' and lomassistant_detected)))
+        complete and runtime_kind in ('bepinex5', 'bepinex6'))
     return {
         'game_dir': str(game_dir),
         'runtime_kind': runtime_kind,

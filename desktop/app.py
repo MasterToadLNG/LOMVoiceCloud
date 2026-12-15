@@ -12,7 +12,8 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox as _messagebox_backend
+from tkinter import scrolledtext, ttk
 from urllib.parse import urlparse
 import webbrowser
 
@@ -29,6 +30,9 @@ import privacy
 import app_log
 import line_feedback
 import playback_control
+import compatibility_matrix
+import maintenance_metrics
+import localization
 from gateway_client import InviteCodeError, verify_connection
 import user_voice
 import user_credit_meter
@@ -39,6 +43,11 @@ import single_instance
 import updater
 import audio_player
 import project_info as project_info_content
+
+
+_current_ui_language = localization.DEFAULT_LANGUAGE
+messagebox = localization.LocalizedMessageBox(
+    _messagebox_backend, lambda: _current_ui_language)
 
 
 BREEZE_INVITE_URL = 'https://breezeblue.ai/zh?code=JLANPM'
@@ -196,6 +205,77 @@ def current_line_action_text(event, running=True, regenerating=False,
     return '当前台词：云端声线，仅维护者可重新生成'
 
 
+class LocalizedStringVar(tk.StringVar):
+    """Tk StringVar that keeps a source string and localizes its display."""
+
+    def __init__(self, master, translator, value=''):
+        self._translator = translator
+        self._source_value = str(value or '')
+        super().__init__(
+            master=master, value=self._translator(self._source_value))
+
+    def set(self, value):
+        self._source_value = str(value or '')
+        super().set(self._translator(self._source_value))
+
+    def source_value(self):
+        return self._source_value
+
+    def refresh_language(self):
+        super().set(self._translator(self._source_value))
+
+
+def empty_cache_counts():
+    return {
+        'local_cache': 0,
+        'gateway_cache': 0,
+        'cloud_generated': 0,
+        'personal': 0,
+    }
+
+
+def cache_source_key(source):
+    return {
+        'local-cache': 'local_cache',
+        'user-cache': 'personal',
+        'gateway-cache': 'gateway_cache',
+        'cloud': 'cloud_generated',
+        'user-voice': 'personal',
+    }.get(str(source or ''), '')
+
+
+def update_cache_counts(counts, source):
+    result = dict(empty_cache_counts())
+    result.update(counts or {})
+    key = cache_source_key(source)
+    if key:
+        result[key] = int(result.get(key) or 0) + 1
+    return result
+
+
+def cache_status_text(source, counts=None):
+    labels = {
+        'local-cache': '本地缓存',
+        'user-cache': '个人音色本地缓存',
+        'gateway-cache': '云端共享缓存',
+        'cloud': '云端新生成',
+        'user-voice': '个人音色新生成',
+    }
+    counts = counts or empty_cache_counts()
+    current = labels.get(str(source or ''), '等待配音')
+    return (
+        '缓存状态：%s｜本会话：本地 %d · 云端共享 %d · 云端新生成 %d · '
+        '个人音色 %d'
+        % (
+            current,
+            int(counts.get('local_cache') or 0),
+            int(counts.get('gateway_cache') or 0),
+            int(counts.get('cloud_generated') or 0),
+            int(counts.get('personal') or 0),
+        )
+    )
+
+
 def format_playback_speed(speed):
     value = round(float(speed or 1.0), 2)
     return '整体播放语速：%.2fx（下一句生效）' % value
@@ -203,12 +283,23 @@ def format_playback_speed(speed):
 
 class VoiceApp:
     def __init__(self, root):
+        global _current_ui_language
         self.root = root
-        self.root.title('活侠传云端配音')
+        config = runtime_paths.load_config()
+        self.ui_language = localization.detect_language(
+            config, os.environ)
+        _current_ui_language = self.ui_language
+        self._ui_text_sources = {}
+        self._ui_tab_sources = []
+        self._localized_vars = []
+        self._log_history = []
+        self._cache_counts = empty_cache_counts()
+        self.compatibility_result = {}
+        self.maintenance_summary = {}
+        self.root.title(self._localize('活侠传云端配音'))
         self.root.geometry('900x700')
         self.root.minsize(760, 620)
 
-        config = runtime_paths.load_config()
         product_mode = runtime_paths.product_mode()
         self.product_mode = product_mode
         configured_gateway = runtime_paths.configured_gateway_url()
@@ -230,28 +321,34 @@ class VoiceApp:
         self.game_var = tk.StringVar(value=config.get('game_path') or '')
         self.configured_output_device = str(
             config.get('output_device') or '').strip()
-        self.output_device_var = tk.StringVar(value='自动（系统默认）')
-        self.output_device_status_var = tk.StringVar(
+        self.output_device_var = tk.StringVar(
+            value=self._localize('自动（系统默认）'))
+        self.output_device_status_var = self._ui_var(
             value='播放设备：自动（系统默认）')
         self.testing_output_device = False
         self.volume_var = tk.DoubleVar(
             value=runtime_paths.playback_volume_percent())
-        self.volume_text_var = tk.StringVar(
+        self.volume_text_var = self._ui_var(
             value='整体配音音量：%d%%'
             % runtime_paths.playback_volume_percent())
         self._volume_save_after = None
         speed = runtime_paths.playback_speed()
         self.playback_speed_var = tk.DoubleVar(value=speed)
-        self.playback_speed_text_var = tk.StringVar(
+        self.playback_speed_text_var = self._ui_var(
             value=format_playback_speed(speed))
         self._speed_save_after = None
-        self.runtime_var = tk.StringVar(value='运行组件：请选择游戏目录')
-        self.status_var = tk.StringVar(value='未连接')
-        self.usage_var = tk.StringVar(value='邀请码积分：未验证')
-        self.validity_var = tk.StringVar(value='邀请码有效期：未验证')
+        self.runtime_var = self._ui_var(value='运行组件：请选择游戏目录')
+        self.compatibility_var = self._ui_var(
+            value='兼容矩阵：等待选择游戏目录')
+        self.status_var = self._ui_var(value='未连接')
+        self.usage_var = self._ui_var(value='邀请码积分：未验证')
+        self.validity_var = self._ui_var(value='邀请码有效期：未验证')
+        self.cache_status_var = self._ui_var(
+            value=cache_status_text('', self._cache_counts))
+        self.maintenance_var = self._ui_var(value='维护观测：尚未读取')
         self.product_version = str(
             runtime_paths.product_info().get('product_version') or 'dev')
-        self.update_var = tk.StringVar(
+        self.update_var = self._ui_var(
             value='客户端版本：%s' % self.product_version)
         self.available_release = {}
         self.update_token = ''
@@ -260,9 +357,9 @@ class VoiceApp:
         self.use_user_voice_var = tk.BooleanVar(
             value=bool(config.get('use_user_voice')))
         self.user_key_var = tk.StringVar(value='')
-        self.user_voice_status_var = tk.StringVar(
+        self.user_voice_status_var = self._ui_var(
             value='个人音色库：未扫描')
-        self.user_credit_var = tk.StringVar(
+        self.user_credit_var = self._ui_var(
             value=format_user_credit_status({}))
         self.project_info_cache_path = runtime_paths.runtime_file(
             'project_info_cache.json')
@@ -273,7 +370,7 @@ class VoiceApp:
         self.project_info_payload = (
             project_info_content.load_cached_project_info(
                 self.project_info_cache_path))
-        self.project_info_status_var = tk.StringVar(
+        self.project_info_status_var = self._ui_var(
             value='项目说明：%s' % self.project_info_source)
         self.client_id = runtime_paths.ensure_client_id()
         self.gateway_verify = runtime_paths.gateway_verify()
@@ -284,19 +381,87 @@ class VoiceApp:
         self.exporting_diagnostics = False
         self.log_queue = queue.Queue()
         self.current_line_snapshot = None
-        self.current_line_status_var = tk.StringVar(
+        self.current_line_status_var = self._ui_var(
             value='当前台词：等待配音进程')
         self.control_command_seq = 0
         self.control_write_lock = threading.Lock()
         self.regenerating_current = False
         self.reporting_problem = False
+        self.ui_language_var = tk.StringVar(
+            value=localization.language_label(self.ui_language))
 
         self._build()
+        self._apply_interface_language()
         self._refresh_runtime_status()
+        self._refresh_maintenance_status()
         self.root.after(100, self._poll_log)
         self.root.after(300, self._ensure_tunnel)
         self.root.protocol('WM_DELETE_WINDOW', self._close)
         self._refresh_status()
+
+    def _localize(self, text):
+        return localization.localize(text, self.ui_language)
+
+    def _ui_var(self, value=''):
+        variable = LocalizedStringVar(
+            self.root, self._localize, value=value)
+        self._localized_vars.append(variable)
+        return variable
+
+    def _set_widget_text(self, widget, source):
+        source = str(source or '')
+        self._ui_text_sources[str(widget)] = source
+        widget.configure(text=self._localize(source))
+
+    def _apply_static_localization(self):
+        def visit(widget):
+            key = str(widget)
+            try:
+                current = widget.cget('text')
+            except (tk.TclError, AttributeError):
+                current = ''
+            if isinstance(current, str) and current:
+                if key not in self._ui_text_sources:
+                    self._ui_text_sources[key] = current
+                try:
+                    widget.configure(
+                        text=self._localize(
+                            self._ui_text_sources[key]))
+                except (tk.TclError, AttributeError):
+                    pass
+            for child in widget.winfo_children():
+                visit(child)
+
+        visit(self.root)
+        tab_ids = list(self.notebook.tabs())
+        if not self._ui_tab_sources:
+            self._ui_tab_sources[:] = [
+                str(self.notebook.tab(tab_id, 'text') or '')
+                for tab_id in tab_ids
+            ]
+        for tab_id, source in zip(tab_ids, self._ui_tab_sources):
+            self.notebook.tab(tab_id, text=self._localize(source))
+
+    def _apply_interface_language(self):
+        global _current_ui_language
+        _current_ui_language = self.ui_language
+        self.root.title(self._localize('活侠传云端配音'))
+        self._apply_static_localization()
+        self._refresh_output_device_language()
+        for variable in self._localized_vars:
+            variable.refresh_language()
+        self._render_project_info(
+            self.project_info_payload, self.project_info_source)
+        self._render_log_display()
+
+    def _change_ui_language(self, _event=None):
+        language = localization.language_from_label(
+            self.ui_language_var.get())
+        if language == self.ui_language:
+            return
+        self.ui_language = language
+        runtime_paths.save_config({'ui_language': language})
+        self._apply_interface_language()
 
     def _build(self):
         outer = ttk.Frame(self.root, padding=12)
@@ -309,6 +474,18 @@ class VoiceApp:
         ttk.Label(
             outer, text='用户只需要填写游戏目录和网关邀请码。',
             foreground='#555').pack(anchor='w', pady=(2, 12))
+
+        language_row = ttk.Frame(outer)
+        language_row.pack(fill='x', pady=(0, 8))
+        ttk.Label(
+            language_row, text='界面语言：').pack(side='right')
+        self.ui_language_combo = ttk.Combobox(
+            language_row, textvariable=self.ui_language_var,
+            values=[label for label, _value in localization.LANGUAGE_LABELS],
+            state='readonly', width=10)
+        self.ui_language_combo.pack(side='right', padx=(0, 6))
+        self.ui_language_combo.bind(
+            '<<ComboboxSelected>>', self._change_ui_language)
 
         self.notebook = ttk.Notebook(outer)
         self.notebook.pack(fill='both', expand=True)
@@ -372,7 +549,9 @@ class VoiceApp:
 
         ttk.Label(form, text='播放设备').grid(
             row=form_row, column=0, sticky='w', padx=(0, 8), pady=4)
-        self.output_device_values = self._output_device_choices()
+        self.raw_output_device_values = self._output_device_choices()
+        self.output_device_values = self._display_output_device_values(
+            self.raw_output_device_values)
         output_row = ttk.Frame(form)
         output_row.grid(row=form_row, column=1, sticky='ew', pady=4)
         output_row.columnconfigure(0, weight=1)
@@ -418,6 +597,13 @@ class VoiceApp:
         ttk.Label(
             status, textvariable=self.update_var,
             foreground='#555').pack(anchor='w')
+        ttk.Label(
+            status, textvariable=self.compatibility_var,
+            foreground='#555').pack(anchor='w')
+        ttk.Label(
+            status, textvariable=self.cache_status_var,
+            foreground='#555', wraplength=820, justify='left').pack(
+                anchor='w', pady=(3, 0))
         volume_row = ttk.Frame(status)
         volume_row.pack(fill='x', pady=(8, 0))
         ttk.Label(volume_row, text='整体配音音量').pack(side='left')
@@ -516,6 +702,17 @@ class VoiceApp:
             command=self._export_diagnostics)
         self.diagnostic_button.pack(side='right', padx=(0, 6))
 
+        maintenance_row = ttk.Frame(log_page)
+        maintenance_row.pack(fill='x', pady=(0, 6))
+        ttk.Label(
+            maintenance_row, textvariable=self.maintenance_var,
+            foreground='#555', wraplength=650, justify='left').pack(
+                side='left', fill='x', expand=True)
+        ttk.Button(
+            maintenance_row, text='刷新维护摘要',
+            command=self._refresh_maintenance_status).pack(
+                side='right', padx=(6, 0))
+
         tts_actions = ttk.Frame(log_page)
         tts_actions.pack(fill='x', pady=(0, 6))
         ttk.Label(
@@ -587,16 +784,40 @@ class VoiceApp:
             text,
             self.gateway_var.get(),
             product_mode=self.product_mode)
+        source = text.rstrip()
+        self._log_history.append(source)
+        if len(self._log_history) > 500:
+            self._log_history = self._log_history[-500:]
+        self._insert_log_line(source)
+
+    def _clear_log_display(self):
+        self._log_history = []
+        self._render_log_display()
+
+    def _insert_log_line(self, source):
+        current = '当前台词' in source or '當前台詞' in source
+        tags = ('current',) if current else ()
         self.log.configure(state='normal')
-        tags = ('current',) if '当前台词' in text else ()
-        self.log.insert('end', text.rstrip() + '\n', tags)
+        self.log.insert('end', self._localize(source) + '\n', tags)
         self.log.see('end')
         self.log.configure(state='disabled')
 
-    def _clear_log_display(self):
+    def _render_log_display(self):
         self.log.configure(state='normal')
         self.log.delete('1.0', 'end')
+        for source in self._log_history:
+            current = '当前台词' in source or '當前台詞' in source
+            tags = ('current',) if current else ()
+            self.log.insert('end', self._localize(source) + '\n', tags)
         self.log.configure(state='disabled')
+        self.log.see('end')
+
+    def _refresh_maintenance_status(self):
+        self.maintenance_summary = maintenance_metrics.summarize(
+            runtime_paths.user_data_dir())
+        self.maintenance_var.set(
+            maintenance_metrics.format_summary(
+                self.maintenance_summary))
 
     def _process_running(self):
         return (
@@ -680,29 +901,36 @@ class VoiceApp:
 
     def _ask_problem_report(self):
         dialog = tk.Toplevel(self.root)
-        dialog.title('标记当前台词有问题')
+        dialog.title(self._localize('标记当前台词有问题'))
         dialog.transient(self.root)
         dialog.resizable(False, False)
         frame = ttk.Frame(dialog, padding=12)
         frame.pack(fill='both', expand=True)
         labels = [label for _reason_id, label in line_feedback.REASON_OPTIONS]
+        display_labels = [self._localize(label) for label in labels]
+        reason_by_label = {
+            self._localize(label): reason_id
+            for reason_id, label in line_feedback.REASON_OPTIONS
+        }
         reason_var = tk.StringVar(
-            value=line_feedback.REASON_LABELS[line_feedback.DEFAULT_REASON])
+            value=self._localize(
+                line_feedback.REASON_LABELS[line_feedback.DEFAULT_REASON]))
         note_var = tk.StringVar(value='')
-        ttk.Label(frame, text='问题类型').grid(
+        ttk.Label(frame, text=self._localize('问题类型')).grid(
             row=0, column=0, sticky='w', pady=(0, 4))
         combo = ttk.Combobox(
-            frame, textvariable=reason_var, values=labels,
+            frame, textvariable=reason_var, values=display_labels,
             state='readonly', width=30)
         combo.grid(row=0, column=1, sticky='ew', pady=(0, 8))
-        ttk.Label(frame, text='补充说明（可选）').grid(
+        ttk.Label(frame, text=self._localize('补充说明（可选）')).grid(
             row=1, column=0, sticky='w', pady=(0, 4))
         entry = ttk.Entry(frame, textvariable=note_var, width=34)
         entry.grid(row=1, column=1, sticky='ew', pady=(0, 10))
         result = {}
 
         def submit():
-            reason = line_feedback.normalize_reason(reason_var.get())
+            reason = reason_by_label.get(reason_var.get()) or (
+                line_feedback.normalize_reason(reason_var.get()))
             if not reason:
                 return
             result['reason'] = reason
@@ -712,9 +940,13 @@ class VoiceApp:
 
         buttons = ttk.Frame(frame)
         buttons.grid(row=2, column=0, columnspan=2, sticky='e')
-        ttk.Button(buttons, text='取消', command=dialog.destroy).pack(
+        ttk.Button(
+            buttons, text=self._localize('取消'),
+            command=dialog.destroy).pack(
             side='right')
-        ttk.Button(buttons, text='提交标记', command=submit).pack(
+        ttk.Button(
+            buttons, text=self._localize('提交标记'),
+            command=submit).pack(
             side='right', padx=(0, 6))
         dialog.bind('<Return>', lambda _event: submit())
         dialog.grab_set()
@@ -742,7 +974,14 @@ class VoiceApp:
     def _handle_control_event(self, event):
         event_type = str((event or {}).get('type') or '')
         if event_type == 'current_line':
+            previous_id = int(
+                (self.current_line_snapshot or {}).get('id') or 0)
             self.current_line_snapshot = dict(event)
+            if int(event.get('id') or 0) != previous_id:
+                self._cache_counts = update_cache_counts(
+                    self._cache_counts, event.get('source'))
+                self.cache_status_var.set(cache_status_text(
+                    event.get('source'), self._cache_counts))
             self._update_current_line_actions()
             return
         if event_type == 'regenerate_started':
@@ -793,27 +1032,43 @@ class VoiceApp:
         text = self.project_info_text
         text.configure(state='normal')
         text.delete('1.0', 'end')
-        text.insert('end', payload.get('title') or '项目说明', 'title')
+        text.insert(
+            'end',
+            self._localize(payload.get('title') or '项目说明'),
+            'title')
         meta = []
         if payload.get('updated_at'):
-            meta.append('更新于 ' + payload['updated_at'])
+            meta.append(
+                self._localize('更新于 ') + payload['updated_at'])
         if payload.get('version'):
-            meta.append('内容版本 %s' % payload['version'])
-        meta.append(source)
+            meta.append(
+                self._localize('内容版本 %s' % payload['version']))
+        meta.append(self._localize(source))
         text.insert('end', '\n' + ' · '.join(meta), 'meta')
         for index, section in enumerate(payload.get('sections') or []):
             kind = section.get('type')
             if kind == 'heading':
-                text.insert('end', '\n' + section.get('text', ''), 'heading')
+                text.insert(
+                    'end',
+                    '\n' + self._localize(section.get('text', '')),
+                    'heading')
             elif kind == 'paragraph':
-                text.insert('end', '\n' + section.get('text', ''), 'body')
+                text.insert(
+                    'end',
+                    '\n' + self._localize(section.get('text', '')),
+                    'body')
             elif kind == 'bullets':
                 for item in section.get('items') or []:
-                    text.insert('end', '\n• ' + item, 'bullet')
+                    text.insert(
+                        'end',
+                        '\n• ' + self._localize(item), 'bullet')
             elif kind == 'link':
                 url = section.get('url') or ''
                 tag = 'link_%d' % index
-                text.insert('end', '\n' + section.get('text', ''), ('body', tag))
+                text.insert(
+                    'end',
+                    '\n' + self._localize(section.get('text', '')),
+                    ('body', tag))
                 text.tag_configure(tag, foreground='#1769aa', underline=True)
                 text.tag_bind(
                     tag, '<Button-1>',
@@ -909,14 +1164,42 @@ class VoiceApp:
             devices = []
         return ['自动（系统默认）'] + devices
 
+    def _display_output_device_values(self, values):
+        return [
+            self._localize(value) if value == '自动（系统默认）' else value
+            for value in values
+        ]
+
+    @staticmethod
+    def _is_auto_output_device(value):
+        return str(value or '') in {
+            '自动（系统默认）',
+            localization.localize('自动（系统默认）', 'zh-Hans'),
+            localization.localize('自动（系统默认）', 'zh-Hant'),
+        }
+
+    def _refresh_output_device_language(self):
+        raw = getattr(self, 'raw_output_device_values', None)
+        if raw is None:
+            return
+        was_auto = self._is_auto_output_device(
+            self.output_device_var.get())
+        self.output_device_values = self._display_output_device_values(raw)
+        self.output_device_combo.configure(
+            values=self.output_device_values)
+        if was_auto:
+            self.output_device_var.set(
+                self._localize('自动（系统默认）'))
+
     def _select_initial_output_device(self):
-        values = self.output_device_values
+        values = self.raw_output_device_values
         desired = self.configured_output_device
         if desired and desired in values:
             self.output_device_var.set(desired)
             self.output_device_status_var.set('播放设备：%s' % desired)
         elif desired:
-            self.output_device_var.set('自动（系统默认）')
+            self.output_device_var.set(
+                self._localize('自动（系统默认）'))
             self.output_device_status_var.set(
                 '播放设备：未找到「%s」，使用系统默认' % desired)
         elif audio_player.DEFAULT_OUTPUT_DEVICE in values:
@@ -924,7 +1207,8 @@ class VoiceApp:
             self.output_device_status_var.set(
                 '播放设备：%s' % audio_player.DEFAULT_OUTPUT_DEVICE)
         else:
-            self.output_device_var.set('自动（系统默认）')
+            self.output_device_var.set(
+                self._localize('自动（系统默认）'))
             self.output_device_status_var.set(
                 '播放设备：自动（系统默认，未找到 SteelSeries）')
         self.output_device_combo.bind(
@@ -932,7 +1216,7 @@ class VoiceApp:
 
     def _on_output_device_changed(self, _event=None):
         value = self.output_device_var.get()
-        if value == '自动（系统默认）':
+        if self._is_auto_output_device(value):
             self.output_device_status_var.set('播放设备：自动（系统默认）')
         else:
             self.output_device_status_var.set('播放设备：%s' % value)
@@ -971,7 +1255,7 @@ class VoiceApp:
 
     def _selected_output_device(self):
         value = self.output_device_var.get()
-        return '' if value == '自动（系统默认）' else value
+        return '' if self._is_auto_output_device(value) else value
 
     def _on_volume_changed(self, value):
         percent = max(0, min(125, int(round(float(value)))))
@@ -1255,7 +1539,8 @@ class VoiceApp:
         messagebox.showerror('个人音色扫描失败', message[:200])
 
     def _choose_game(self):
-        path = filedialog.askdirectory(title='选择活侠传游戏目录')
+        path = filedialog.askdirectory(
+            title=self._localize('选择活侠传游戏目录'))
         if path:
             self.game_var.set(path)
             self._refresh_runtime_status()
@@ -1264,23 +1549,30 @@ class VoiceApp:
         game = self.game_var.get().strip()
         if not self._game_valid():
             self.runtime_var.set('运行组件：请选择包含 Mortal.exe 的游戏目录')
-            self.runtime_button.configure(
-                text='安装运行组件', state='disabled')
+            self.compatibility_var.set('兼容矩阵：等待选择游戏目录')
+            self._set_widget_text(
+                self.runtime_button, '安装运行组件')
+            self.runtime_button.configure(state='disabled')
             return
         try:
             state = bepinex_install.inspect_runtime(ROOT, game)
         except Exception as exc:
             self.runtime_var.set('运行组件：检查失败')
-            self.runtime_button.configure(
-                text='修复运行组件', state='normal')
+            self.compatibility_var.set('兼容矩阵：检查失败')
+            self._set_widget_text(
+                self.runtime_button, '修复运行组件')
+            self.runtime_button.configure(state='normal')
             self._append_log('[运行组件] 检查失败：%s' % exc)
             return
+        self.compatibility_result = compatibility_matrix.runtime_match(state)
+        self.compatibility_var.set(
+            '兼容矩阵：%s' % (
+                self.compatibility_result.get('summary') or '未识别'))
         runtime_kind = str(state.get('runtime_kind') or '')
         if runtime_kind == 'bepinex6':
             if state['complete'] and state.get('plugin_supported'):
                 text = (
-                    '运行组件：已检测到 BepInEx 6'
-                    '（LOMAssistant 兼容加载）')
+                    '运行组件：已检测到 BepInEx 6（原生加载）')
             elif state['complete']:
                 text = '运行组件：BepInEx 6 需配合 LOMAssistant 使用'
             elif state.get('missing'):
@@ -1290,13 +1582,13 @@ class VoiceApp:
             else:
                 text = '运行组件：BepInEx 6 不可用'
             self.runtime_var.set(text)
-            self.runtime_button.configure(
-                text='保留现有组件', state='disabled')
+            self._set_widget_text(self.runtime_button, '保留现有组件')
+            self.runtime_button.configure(state='disabled')
             return
         if not state['package_available']:
             self.runtime_var.set('运行组件：产品未内置 BepInEx')
-            self.runtime_button.configure(
-                text='安装运行组件', state='disabled')
+            self._set_widget_text(self.runtime_button, '安装运行组件')
+            self.runtime_button.configure(state='disabled')
             return
         if state['complete']:
             if state['bundle_match']:
@@ -1306,8 +1598,8 @@ class VoiceApp:
             else:
                 self.runtime_var.set(
                     '运行组件：已检测到 BepInEx 5，如异常可点击修复')
-            self.runtime_button.configure(
-                text='修复运行组件', state='normal')
+            self._set_widget_text(self.runtime_button, '修复运行组件')
+            self.runtime_button.configure(state='normal')
         else:
             missing = len(state['missing'])
             if (runtime_kind == 'unknown'
@@ -1316,8 +1608,8 @@ class VoiceApp:
             else:
                 text = '运行组件：不完整（缺少 %d 个核心文件）' % missing
             self.runtime_var.set(text)
-            self.runtime_button.configure(
-                text='安装运行组件', state='normal')
+            self._set_widget_text(self.runtime_button, '安装运行组件')
+            self.runtime_button.configure(state='normal')
 
     def _install_runtime_component(self):
         if not self._game_valid():
@@ -1337,8 +1629,7 @@ class VoiceApp:
                 '保留现有运行组件',
                 '当前游戏使用 BepInEx 6。为避免导致 LOMAssistant 不可用，'
                 '产品不会安装或覆盖 BepInEx 5。\n\n'
-                '请保留现有 BepInEx 6 和 LOMAssistant；台词插件会由'
-                'LOMAssistant 的兼容层加载。')
+                '请保留现有 BepInEx 6；产品会安装原生 BepInEx 6 台词插件。')
             self._refresh_runtime_status()
             return False
         if state['complete'] and state['bundle_match']:
@@ -1385,23 +1676,15 @@ class VoiceApp:
         game = self.game_var.get().strip()
         state = bepinex_install.inspect_runtime(ROOT, game)
         if state.get('runtime_kind') == 'bepinex6':
-            if state['complete'] and state.get('plugin_supported'):
+            if state['complete']:
                 bepinex_install.register_game(
                     game, runtime_paths.user_root())
                 return True
-            if state['complete']:
-                messagebox.showerror(
-                    '需要 LOMAssistant 兼容层',
-                    '当前游戏使用 BepInEx 6。台词插件需要通过 LOMAssistant'
-                    '的 BepInEx 5 兼容层加载。\n\n'
-                    '请先安装 LOMAssistant，再重新启动配音。产品不会'
-                    '安装 BepInEx 5 覆盖现有组件。')
-            else:
-                messagebox.showerror(
-                    'BepInEx 6 不完整',
-                    '检测到 BepInEx 6，但核心文件不完整。为避免破坏'
-                    ' LOMAssistant，产品不会自动降级为 BepInEx 5。\n\n'
-                    '请先修复 BepInEx 6 和 LOMAssistant，再重新启动配音。')
+            messagebox.showerror(
+                'BepInEx 6 不完整',
+                '检测到 BepInEx 6，但核心文件不完整。为避免破坏'
+                ' LOMAssistant，产品不会自动降级为 BepInEx 5。\n\n'
+                '请先修复 BepInEx 6，再重新启动配音。')
             return False
         if state['complete']:
             bepinex_install.register_game(
@@ -1837,6 +2120,8 @@ class VoiceApp:
 
     def _launch_voice_process(self):
         self.validating = False
+        self._cache_counts = empty_cache_counts()
+        self.cache_status_var.set(cache_status_text('', self._cache_counts))
         user_credit_meter.clear_status()
         self.user_credit_var.set(
             '个人音色积分：等待会话启动'
@@ -1921,6 +2206,7 @@ class VoiceApp:
                 if isinstance(item, tuple) and item[0] == '__EXIT__':
                     self._append_log('[UI] 配音进程已退出，代码=%s' % item[1])
                     self.process = None
+                    self._refresh_maintenance_status()
                     self.start_button.configure(state='normal')
                     self.stop_button.configure(state='disabled')
                     self._reset_current_line_actions()
@@ -1987,8 +2273,10 @@ class VoiceApp:
         try:
             if not self._ensure_runtime_ready():
                 return False
+            runtime_state = bepinex_install.inspect_runtime(ROOT, game)
             install = plugin_install.install_plugin(
-                ROOT, game, runtime_paths.user_data_dir())
+                ROOT, game, runtime_paths.user_data_dir(),
+                runtime_kind=runtime_state.get('runtime_kind') or '')
             if install['copied']:
                 self._append_log(
                     '[插件] 已安装/更新录制插件：%s'
@@ -2054,8 +2342,11 @@ class VoiceApp:
 
 
 def main():
+    global _current_ui_language
     app_log.install_exception_hooks('ui')
     app_log.event('ui', 'app_start')
+    _current_ui_language = localization.detect_language(
+        runtime_paths.load_config(), os.environ)
     lock = single_instance.acquire('HuoxiaPeiyin.UI')
     if lock is None:
         messagebox.showinfo(

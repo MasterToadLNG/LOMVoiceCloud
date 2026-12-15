@@ -10,6 +10,10 @@ import unicodedata
 
 import runtime_paths
 import secret_store
+try:
+    import text_normalizer
+except Exception:
+    text_normalizer = None
 
 
 CREDENTIALS_FILE = runtime_paths.runtime_file('user_voice_credentials.json')
@@ -76,6 +80,8 @@ def account_fingerprint(api_key):
 
 def normalize_name(value):
     value = unicodedata.normalize('NFKC', str(value or '')).strip()
+    if text_normalizer is not None:
+        value = text_normalizer.simplify(value)
     value = re.sub(r'\s+', '', value).casefold()
     return value
 

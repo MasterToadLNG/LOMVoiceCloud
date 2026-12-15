@@ -30,16 +30,17 @@ def _meta(event):
     }
 
 
-def build(events, texts, indexed_scripts, script_names):
+def build(events, texts, indexed_scripts, script_names, normalize=None):
     """返回 (by_script, faces, arts)；只补 scene_index 完全缺席的脚本。"""
     indexed_scripts = set(indexed_scripts or ())
     script_names = set(script_names or ())
+    normalize = normalize or (lambda value: value)
     text_to_candidates = {}
     for key, value in (texts or {}).items():
         script = _script_from_key(key, script_names)
         if not script or script in indexed_scripts:
             continue
-        text = re.sub(r'\s+', ' ', value or '').strip()
+        text = normalize(re.sub(r'\s+', ' ', value or '').strip())
         if text:
             text_to_candidates.setdefault(text, []).append(
                 (script, str(key)))
@@ -57,7 +58,8 @@ def build(events, texts, indexed_scripts, script_names):
         current_rows = []
 
     for event in events or ():
-        text = re.sub(r'\s+', ' ', event.get('text') or '').strip()
+        text = normalize(
+            re.sub(r'\s+', ' ', event.get('text') or '').strip())
         candidates = text_to_candidates.get(text) or []
         scripts = {script for script, _key in candidates}
         if current_script and current_script in scripts:

@@ -323,6 +323,11 @@ class GatewayEngine:
         return self._post_plan_payload(
             '/test/prefetch_plan', payload, '获取云端预读计划')
 
+    def session_plan(self, payload):
+        """Resolve scene context and prefetch candidates in one request."""
+        return self._post_plan_payload(
+            '/test/session_plan', payload, '获取云端会话计划')
+
     def report_problem(self, payload):
         """Submit a structured line problem marker without generating audio."""
         return self._post_plan_payload(

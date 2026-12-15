@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import difflib
 import re
 
+import text_normalizer
 
 EQUIVALENT_LOOKAHEAD_ROWS = 8
 MIN_EQUIVALENT_LOOKAHEAD_ROWS = 4
@@ -35,12 +36,15 @@ class SceneLocator:
         self.by_script = by_script or {}
         self.by_text = by_text or {}
         self.by_pfx = by_pfx or {}
+        self._plain_rows_cache = {}
+        self._plain_texts_cache = {}
+        self._plain_position_cache = {}
 
     @staticmethod
     def _canonical_text(text):
         text = re.sub(r'\{[^{}]*\}', '', str(text or ''))
         text = re.sub(r'\s+', ' ', text).strip()
-        return text.replace('妳', '你')
+        return text_normalizer.simplify(text).replace('妳', '你')
 
     def _script_rows(self, script, role_resolver=None):
         rows = []
@@ -60,6 +64,50 @@ class SceneLocator:
             rows.append((int(index), canonical_text, identity))
         return rows
 
+    def _plain_rows(self, script):
+        """Return cached text-only rows without repeating normalization."""
+        rows = self._plain_rows_cache.get(script)
+        if rows is None:
+            rows = self._script_rows(script)
+            self._plain_rows_cache[script] = rows
+            self._plain_texts_cache[script] = tuple(
+                row[1] for row in rows)
+        return rows
+
+    def _plain_texts(self, script):
+        self._plain_rows(script)
+        return self._plain_texts_cache.get(script) or ()
+
+    def _plain_positions(self, script):
+        """Map source line indexes to positions in the filtered row list."""
+        positions = self._plain_position_cache.get(script)
+        if positions is None:
+            positions = {
+                row[0]: position
+                for position, row in enumerate(self._plain_rows(script))
+            }
+            self._plain_position_cache[script] = positions
+        return positions
+
+    def _sequence_candidates(self, last_text):
+        """Use the exact-text index to limit sequence checks to real candidates."""
+        candidates = []
+        seen = set()
+        for spot in self.by_text.get(last_text) or ():
+            script = str(spot.get('s') or '')
+            if not script:
+                continue
+            position = self._plain_positions(script).get(
+                int(spot.get('i') or 0))
+            if position is None:
+                continue
+            key = (script, position)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(key)
+        return candidates
+
     def _script_signature(self, script, role_resolver=None):
         """用句号、文本和角色身份描述一个剧本的可定位序列。
 
@@ -76,10 +124,19 @@ class SceneLocator:
         return tuple(rows)
 
     def _equivalent_scripts(self, scripts, role_resolver=None):
+        scripts = [script for script in scripts if script]
+        if not scripts:
+            return False
+        # 文本序列不同就不可能是等价剧本，先做便宜的拒绝，避免为几百个
+        # 重复短句候选重复解析角色身份。
+        first_texts = self._plain_texts(scripts[0])
+        if not first_texts or any(
+                self._plain_texts(script) != first_texts
+                for script in scripts[1:]):
+            return False
         signatures = {
             self._script_signature(script, role_resolver)
             for script in scripts
-            if script
         }
         return len(signatures) == 1 and bool(next(iter(signatures), ()))
 
@@ -135,6 +192,19 @@ class SceneLocator:
         return min(spots, key=lambda x: (
             abs(int(x.get('i') or 0) - current_index),
             int(x.get('i') or 0)))
+
+    @staticmethod
+    def _nearest_ambiguous(spots, current_index):
+        """Only an equal-distance tie is ambiguous in a known scene."""
+        locations = {}
+        for spot in spots:
+            key = (str(spot.get('s') or ''), int(spot.get('i') or 0))
+            locations.setdefault(
+                key, abs(key[1] - int(current_index or 0)))
+        if len(locations) < 2:
+            return False
+        distances = sorted(locations.values())
+        return distances[0] == distances[1]
 
     def _equivalent_lookahead(self, spots, role_resolver=None):
         """Return a safe candidate when duplicate scripts share the prefetch window."""
@@ -201,7 +271,8 @@ class SceneLocator:
                         return self._location(
                             spot, text, 1.0 if exact else 0.68,
                             'current_scene_role_hint',
-                            ambiguous=len(hinted) > 1)
+                            ambiguous=self._nearest_ambiguous(
+                                hinted, max(0, current_index)))
                 spot = self._nearest(same, max(0, current_index))
                 return self._location(
                     spot, text, 1.0 if exact else 0.68,
@@ -311,26 +382,33 @@ class SceneLocator:
         实际台词通常已经形成唯一序列。只在完整后缀唯一匹配时返回位置，
         不按相似度猜测。
         """
-        canonical = [
-            self._canonical_text(text)
-            for text in (texts or [])
-            if self._canonical_text(text)
-        ]
+        canonical = []
+        for text in texts or ():
+            value = self._canonical_text(text)
+            if value:
+                canonical.append(value)
         min_context = max(2, int(min_context or 2))
         if len(canonical) < min_context:
             return None
 
+        # 所有匹配都必须包含最后一句；先借助现有台词索引定位少量候选，
+        # 无需为每个后缀长度重新扫描全部剧本。
+        candidates = self._sequence_candidates(canonical[-1])
+        if not candidates:
+            return None
         for length in range(len(canonical), min_context - 1, -1):
             suffix = canonical[-length:]
             matches = []
-            for script, source_rows in self.by_script.items():
-                rows = self._script_rows(script)
-                row_texts = [text for _index, text, _identity in rows]
-                for position in range(len(rows) - length + 1):
-                    if row_texts[position:position + length] != suffix:
-                        continue
-                    index, text, speaker = rows[position + length - 1]
-                    matches.append((script, index, speaker, text))
+            for script, end_position in candidates:
+                start = end_position - length + 1
+                if start < 0:
+                    continue
+                end = end_position + 1
+                if self._plain_texts(script)[start:end] != tuple(suffix):
+                    continue
+                rows = self._plain_rows(script)
+                index, text, speaker = rows[end_position]
+                matches.append((script, index, speaker, text))
             if len(matches) == 1:
                 script, index, speaker, text = matches[0]
                 return SceneLocation(

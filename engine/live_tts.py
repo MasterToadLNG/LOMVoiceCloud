@@ -45,6 +45,7 @@ import concurrency_policy
 import prefetch_metrics
 import prefetch_validation
 import prefetch_policy
+import branch_events
 import thought_index
 import cache_resolver
 import runtime_cache
@@ -57,6 +58,7 @@ import combat_filter
 import nonhuman_filter
 import audio_quality
 import audio_effects
+import text_normalizer
 import credit_meter
 import user_credit_meter
 import console_style
@@ -81,6 +83,9 @@ AUDIO = str(runtime_paths.audio_dir())
 AUDIO_REGENERATED = str(runtime_paths.user_data_dir() / 'audio_regenerated')
 LINES = str(runtime_paths.runtime_file('lines.jsonl'))
 BATTLE_PLAN = str(runtime_paths.runtime_file('battle_plan.jsonl'))
+BRANCH_EVENTS = (
+    os.environ.get('HUOXIA_BRANCH_EVENTS')
+    or str(runtime_paths.user_data_dir() / 'branch_events.jsonl'))
 VOICE = str(runtime_paths.voice_dir())
 FADE_MS = 12
 MIN_AUDIO_SECONDS = 0.10
@@ -96,6 +101,7 @@ SCENE_IDENTITY_OVERRIDES = os.path.join(VOICE, 'scene_identity_overrides.json')
 
 # 音色检查/漂移重试目前默认关闭，避免额外分析、重试和等待。
 VOICE_CHECK_ENABLED = False
+_REMOTE_PLAN_UNSET = object()
 
 
 def prompt_override_id(plan):
@@ -156,6 +162,13 @@ def clean_text(text):
     return t
 
 
+def clean_speech_text(text):
+    """Remove game markup but keep the script variant for Breeze synthesis."""
+    t = re.sub(r'\{[^{}]*\}', '', text or '')
+    t = re.sub(r'<[^<>]*>', '', t)
+    return re.sub(r'\s+', ' ', t).strip()
+
+
 def role_from_learned_speaker(catalog, learned_art_to_oid, name):
     """先把说话人当普通角色名解析，再把立绘式 ID 回退到历史绑定。
 
@@ -209,6 +222,56 @@ def remember_recent_event(events, event_time, text, max_age_ms=RECENT_EVENT_CONT
     else:
         result.append(current)
     return result[-max(1, int(limit)):]
+
+
+def remember_recent_event_context(
+        events, event_time, text, speaker='', art_id='', scene='',
+        max_age_ms=RECENT_EVENT_CONTEXT_MS, limit=12):
+    """Keep compact context for server-side session and Free learning."""
+    text = clean_text(text)
+    if not text:
+        return list(events or [])[-limit:]
+    try:
+        event_time = int(event_time or 0)
+    except (TypeError, ValueError):
+        event_time = 0
+    current = {
+        't': event_time,
+        'text': text,
+        'speaker': str(speaker or '').strip(),
+        'art_id': str(art_id or '').strip(),
+        'scene': str(scene or '').strip(),
+    }
+    result = list(events or [])
+    if result and result[-1].get('t') == event_time:
+        result[-1] = current
+    elif (not result or not result[-1].get('t') or not event_time
+          or event_time - result[-1].get('t', 0) > max_age_ms):
+        result = [current]
+    else:
+        result.append(current)
+    return result[-max(1, int(limit)):]
+
+
+def scene_location_from_session(payload):
+    """Convert a server session location into the local value object."""
+    if not isinstance(payload, dict) or not payload.get('script'):
+        return None
+    try:
+        return scene_locator.SceneLocation(
+            script=str(payload.get('script') or ''),
+            index=int(payload.get('index') or 0),
+            key=str(payload.get('key') or ''),
+            speaker=str(payload.get('speaker') or ''),
+            text=str(payload.get('text') or ''),
+            confidence=float(payload.get('confidence') or 0.0),
+            source=str(payload.get('source') or ''),
+            ambiguous=bool(payload.get('ambiguous')),
+            safe_lookahead=max(
+                0, int(payload.get('safe_lookahead') or 0)),
+        )
+    except (TypeError, ValueError):
+        return None
 
 
 def branch_prefetch_job(row, seq, obj, generation):
@@ -281,6 +344,45 @@ def server_prefetch_candidates(remote_plan):
             continue
         result[index] = row
     return result
+
+
+def merge_prefetch_sequence_rows(seqs, remote_by_index):
+    """Merge authoritative server candidates into the local sparse row view."""
+    rows = list(seqs or ())
+    known_indices = {int(row[0]) for row in rows}
+    for candidate_index, candidate in (remote_by_index or {}).items():
+        index = int(candidate_index)
+        if index in known_indices:
+            continue
+        rows.append((
+            index,
+            str(candidate.get('speaker') or ''),
+            str(candidate.get('text') or ''),
+        ))
+        known_indices.add(index)
+    rows.sort(key=lambda row: int(row[0]))
+    return rows
+
+
+def localize_prefetch_plan(remote_plan, script_variant):
+    """Fill variant text when talking to a server predating prefetch v7."""
+    if (not isinstance(remote_plan, dict)
+            or text_normalizer.normalize_variant(script_variant)
+            != text_normalizer.ZH_HANT
+            or text_normalizer.normalize_variant(
+                remote_plan.get('script_variant'), '')
+            == text_normalizer.ZH_HANT):
+        return remote_plan
+    for key in ('candidates', 'branch_heads', 'selection_heads'):
+        for row in remote_plan.get(key) or ():
+            if not isinstance(row, dict):
+                continue
+            for field in ('text', 'prev_text'):
+                if row.get(field):
+                    row[field] = text_normalizer.traditionalize(
+                        row.get(field) or '')
+    remote_plan['script_variant'] = text_normalizer.ZH_HANT
+    return remote_plan
 
 
 def playback_effect_for_plan(plan, role_profiles, line_profiles, oid,
@@ -797,6 +899,9 @@ def main():
     by_pfx = {}
     state = {'script': '', 'idx': -1, 'seq': 0,
              'last_event_speaker': '', 'last_event_text': '',
+             'script_variant': text_normalizer.ZH_HANS,
+             'pf_selection_pending': {},
+             'selection_event_seen': {},
              'pf_pending': set(), 'pf_generation': 0, 'in_combat': False,
              'pf_window': set(),
              'combat_skip_texts': combat_talk_texts,
@@ -808,7 +913,10 @@ def main():
              'text_flags': {},
              'thought_spots': set(),
              'recent_events': [],
+             'recent_event_contexts': [],
+             'session_free_bootstrap_sent': False,
              'scene_identity_overrides': load_scene_identity_overrides()}
+    branch_event_watcher = branch_events.BranchEventWatcher(BRANCH_EVENTS)
     pf_metrics = prefetch_metrics.PrefetchMetrics()
     pf_q = queue.PriorityQueue()
     pf_enqueue_lock = threading.Lock()
@@ -921,7 +1029,8 @@ def main():
                     if event_text:
                         c = event_spk_by_text.setdefault(event_text, {})
                         c[sp_ev] = c.get(sp_ev, 0) + 1
-                    base = (sp_ev.split(',')[0] or '').strip()
+                    base = text_normalizer.simplify(
+                        (sp_ev.split(',')[0] or '').strip())
                     am = re.search(r'obj=([A-Za-z0-9_]+)', eo.get('art') or '')
                     if am:
                         art_key = am.group(1)
@@ -939,6 +1048,16 @@ def main():
                 (eo.get('t') or 0, clean_text(eo.get('text') or ''))
                 for eo in event_rows[-12:]
                 if clean_text(eo.get('text') or '')
+            ]
+            state['recent_event_contexts'] = [
+                {
+                    't': event_time,
+                    'text': event_text,
+                    'speaker': '',
+                    'art_id': '',
+                    'scene': '',
+                }
+                for event_time, event_text in state['recent_events']
             ]
             state['observed'] = {k: v[0] for k, v in obs.items()}
             # 一两字的短句会在不同角色间重复，不能按出现次数猜说话人。
@@ -961,7 +1080,8 @@ def main():
             }
             fallback_scripts, fallback_faces, fallback_arts = (
                 scene_fallback.build(
-                    event_rows, texts, set(by_script), script_names))
+                    event_rows, texts, set(by_script), script_names,
+                    normalize=clean_text))
             for script, rows in fallback_scripts.items():
                 by_script[script] = rows
                 for line_index, line_speaker, line_text in rows:
@@ -1107,22 +1227,208 @@ def main():
                 t.start()
                 pf_threads.append(t)
 
+    def selection_job_key(job):
+        return (job[0], job[1], job[2])
+
+    def selection_meta_for(job):
+        return (state.get('pf_selection_pending') or {}).get(
+            selection_job_key(job))
+
+    def finish_selection_meta(
+            job, outcome, credits=0.0, reason=''):
+        meta = (state.get('pf_selection_pending') or {}).pop(
+            selection_job_key(job), None)
+        if not meta:
+            return None
+        if outcome == 'completed':
+            pf_metrics.record_selection_completed(credits)
+        elif outcome == 'canceled':
+            pf_metrics.record_selection_canceled(credits)
+        elif outcome == 'failed':
+            pf_metrics.record_selection_failed()
+        else:
+            pf_metrics.record_selection_skipped(reason or outcome)
+        return meta
+
+    def ensure_after_added(added):
+        if not added:
+            return
+        with pf_worker_lock:
+            alive_count = len([t for t in pf_threads if t.is_alive()])
+            active_count = pf_state['active']
+        needed = min(
+            pf_max_workers,
+            max(1, args.prefetch_workers,
+                len(state.get('pf_pending') or [])))
+        if active_count >= alive_count:
+            needed = max(
+                needed, min(pf_max_workers, alive_count + 2))
+        ensure_prefetch_workers(needed)
+        print(
+            '  （预读排队 %d 句，工作线程 %d，执行中 %d）'
+            % (added, len(pf_threads), pf_state['active']),
+            flush=True)
+
+    def enqueue_branch_rows(rows, seq, source_script,
+                            selection_meta=None):
+        added = 0
+        for branch_row in rows or ():
+            branch_job = branch_prefetch_job(
+                branch_row, seq, obj, state['pf_generation'])
+            if branch_job is None:
+                if selection_meta:
+                    pf_metrics.record_selection_skipped('invalid_target')
+                continue
+            (branch_seq, target_script, target_index, branch_spk,
+             branch_text, branch_oid, branch_vid, branch_face,
+             branch_prev_spk, branch_prev_text, branch_art,
+             branch_generation, branch_attempt) = branch_job
+            branch_key = (seq, target_script, target_index)
+            if branch_key in state['pf_pending']:
+                if selection_meta:
+                    pf_metrics.record_selection_skipped(
+                        'already_pending')
+                continue
+            branch_info = obj.get(branch_oid) or {}
+            branch_credit_est = credit_meter.credits_for_text(
+                branch_text)
+            if not branch_budget_allows(
+                    pf_state['branch_credits_used'],
+                    branch_credit_est,
+                    args.prefetch_branch_budget):
+                if selection_meta:
+                    pf_metrics.record_selection_skipped('branch_budget')
+                if not pf_state['branch_budget_noted']:
+                    print(
+                        '  [分支预读预算] 已达到 %.2f/%.2f credits，'
+                        '停止新增分支预读'
+                        % (pf_state['branch_credits_used'],
+                           args.prefetch_branch_budget),
+                        flush=True)
+                    pf_state['branch_budget_noted'] = True
+                continue
+            free_player_desc = (
+                branch_art.strip().lower() == 'character')
+            plan_tmp = build_plan_safe(
+                '分支预读计划#%d' % target_index,
+                branch_text, branch_spk, branch_info, branch_oid,
+                art_id=branch_art, face=branch_face or None,
+                prev_spk=branch_prev_spk,
+                prev_text=branch_prev_text,
+                free_player_desc=free_player_desc,
+                small_text=bool(
+                    (state.get('text_flags') or {}).get(
+                        (target_script, target_index), {}).get(
+                            'small_text')),
+                large_text=bool(
+                    (state.get('text_flags') or {}).get(
+                        (target_script, target_index), {}).get(
+                            'large_text')))
+            if plan_tmp is None:
+                if selection_meta:
+                    pf_metrics.record_selection_skipped('no_plan')
+                continue
+            if find_planned_cached(
+                    plan_tmp, branch_spk, allow_aliases=True):
+                if selection_meta:
+                    pf_metrics.record_selection_skipped(
+                        'already_cached')
+                continue
+            selection_fields = {}
+            if selection_meta:
+                state['pf_selection_pending'][branch_key] = dict(
+                    selection_meta)
+                selection_fields = {
+                    'prefetch_source': 'selection',
+                    'selection_key': str(
+                        selection_meta.get('key') or ''),
+                    'selection_kind': str(
+                        selection_meta.get('kind') or ''),
+                    'selection_event_at': int(
+                        selection_meta.get('t') or 0),
+                    'selection_event_script': str(
+                        selection_meta.get('script') or ''),
+                    'selection_event_index': int(
+                        selection_meta.get('index') or -1),
+                }
+            else:
+                selection_fields = {
+                    'prefetch_source': 'tail_branch',
+                }
+            try:
+                render_log.log(
+                    src='branch-plan',
+                    key=plan_tmp.cache_key,
+                    spk=branch_spk,
+                    oid=branch_oid,
+                    text=branch_text[:120],
+                    script=target_script,
+                    art=branch_art,
+                    face=branch_face,
+                    billable_units=0,
+                    credits=0,
+                    credit_source='platform',
+                    cache_origin='',
+                    cache_location='memory',
+                    cache_path='branch-plan',
+                    gateway_cache_status='not-requested',
+                    branch_source_script=source_script,
+                    branch_target_script=target_script,
+                    branch_estimated_credits=branch_credit_est,
+                    branch_budget_used=(
+                        pf_state['branch_credits_used']
+                        + branch_credit_est),
+                    branch_budget=args.prefetch_branch_budget,
+                    branch_path_state=str(
+                        branch_row.get('branch_path_state') or ''),
+                    prompt_policy_version=plan_tmp.prompt_policy_version,
+                    emotion=plan_tmp.spec.get('emotion'),
+                    intensity=plan_tmp.spec.get('intensity'),
+                    **selection_fields)
+            except Exception:
+                pass
+            state['pf_pending'].add(branch_key)
+            pf_metrics.record_planned(confirmed=False)
+            if selection_meta:
+                pf_metrics.record_selection_planned(branch_credit_est)
+            pf_state['branch_credits_used'] += branch_credit_est
+            enqueue_prefetch(branch_job)
+            print(
+                '  [%s] %s -> %s #%d %s %s [路径=%s] ~%.2f积分 '
+                '[分支预算 %.2f/%.2f]'
+                % ('选支预读计划' if selection_meta else '分支预读计划',
+                   source_script, target_script, target_index,
+                   voice_tag(branch_info), branch_text[:14],
+                   branch_row.get('branch_path_state') or 'unknown',
+                   branch_credit_est,
+                   pf_state['branch_credits_used'],
+                   args.prefetch_branch_budget),
+                flush=True)
+            added += 1
+        ensure_after_added(added)
+        return added
+
     def _process_prefetch_job_inner(job, retry_state):
         seq, script, line_idx, spk, text, oid, vid, face, prev_spk, prev_text,             art_id, generation, attempt = job
+        is_selection = selection_meta_for(job) is not None
         if audio_quality.is_punctuation_only(text):
             print('  [预读跳过] 纯标点无有效文字：%s' % text[:12], flush=True)
+            finish_selection_meta(job, 'skipped', reason='punctuation')
             return
         free_player_desc = str(art_id or '').strip().lower() == 'character'
         if generation != state['pf_generation']:
             pf_metrics.record_cancel()
+            finish_selection_meta(job, 'canceled')
             print('  [预读取消] #%d 队列已清空' % line_idx, flush=True)
             return
         if state['seq'] != seq:
             pf_metrics.record_cancel()
+            finish_selection_meta(job, 'canceled')
             print('  [预读取消] #%d 剧本已切换' % line_idx, flush=True)
             return
         if (script == state['script']
                 and line_idx != state['idx']
+                and not is_selection
                 and not prefetch_policy.key_in_window(
                     script, line_idx, state.get('pf_window') or set())):
             window_text = ','.join(
@@ -1131,6 +1437,7 @@ def main():
             print('  [预读取消] #%d 已不在自适应预读窗口 [%s]'
                   % (line_idx, window_text or '-'), flush=True)
             pf_metrics.record_cancel()
+            finish_selection_meta(job, 'canceled')
             return
         direct_art = role_from_art(art_id) if art_id else None
         voice_match = None
@@ -1159,10 +1466,13 @@ def main():
         key = plan.cache_key
         if not vid:
             pf_metrics.record_failed()
+            finish_selection_meta(job, 'failed')
             print('  [预读跳过] #%d 没有云端音色' % line_idx, flush=True)
             return
         if find_planned_cached(
                 plan, spk, allow_aliases=not visual_borrow):
+            finish_selection_meta(
+                job, 'skipped', reason='already_cached')
             print('  [预读跳过] #%d 已有缓存 %s' % (line_idx, text[:14]), flush=True)
             return
         chunk_n = len(split_tts_chunks(speech_text))
@@ -1175,10 +1485,14 @@ def main():
         claim, claim_owner = claim_generation(key)
         if not claim_owner:
             if not claim['event'].wait(45.0):
+                finish_selection_meta(job, 'canceled')
                 print('  [预读等待] #%d 同一句请求超时' % line_idx, flush=True)
                 return
             if claim.get('error') is not None or claim.get('result') is None:
+                finish_selection_meta(job, 'failed')
                 return
+            finish_selection_meta(
+                job, 'skipped', reason='reused_inflight')
             print('  [预读复用] #%d 同一句已由其他线程生成' % line_idx, flush=True)
             return
         else:
@@ -1189,12 +1503,14 @@ def main():
                     stale_window = (
                         script == state['script']
                         and line_idx != state['idx']
+                        and not is_selection
                         and not prefetch_policy.key_in_window(
                             script, line_idx, state.get('pf_window') or set()))
                     if generation != state['pf_generation'] or stale_window:
                         print('  [预读取消] #%d 等待并发期间已过窗口' % line_idx,
                               flush=True)
                         pf_metrics.record_cancel()
+                        finish_selection_meta(job, 'canceled')
                         finish_generation(
                             claim, error=RuntimeError('prefetch cancelled'))
                         return
@@ -1245,6 +1561,7 @@ def main():
                     return
         if arr is None or len(arr) < int(eng.sr * MIN_AUDIO_SECONDS):
             pf_metrics.record_failed()
+            finish_selection_meta(job, 'failed')
             print('  [预读失败] #%d 返回音频为空' % line_idx, flush=True)
             finish_generation(claim, error=RuntimeError('empty prefetch audio'))
             return
@@ -1252,6 +1569,8 @@ def main():
             units = credit_meter.billable_units(text)
             pf_metrics.record_cancel(
                 after_submit=True, units=units, credits=units / 10.0)
+            finish_selection_meta(
+                job, 'canceled', credits=units / 10.0)
             print('  [预读取消] #%d 合成完成时队列已清空' % line_idx, flush=True)
             finish_generation(claim, error=RuntimeError('prefetch cancelled'))
             return
@@ -1265,12 +1584,15 @@ def main():
                 prompt_policy_version=plan.prompt_policy_version)
         if arr is None:
             pf_metrics.record_failed()
+            finish_selection_meta(job, 'failed')
             finish_generation(claim, error=RuntimeError('voice stabilization failed'))
             return
         if generation != state['pf_generation']:
             units = credit_meter.billable_units(text)
             pf_metrics.record_cancel(
                 after_submit=True, units=units, credits=units / 10.0)
+            finish_selection_meta(
+                job, 'canceled', credits=units / 10.0)
             print('  [预读取消] #%d 音色复核期间队列已清空' % line_idx, flush=True)
             finish_generation(claim, error=RuntimeError('prefetch cancelled'))
             return
@@ -1349,6 +1671,22 @@ def main():
                      plan.performance_mode
                      or cache_resolver.performance_mode(oid)),
                  'generation_tag': tag_pf}))
+            selection_meta = selection_meta_for(job)
+            selection_fields = {}
+            if selection_meta:
+                selection_fields = {
+                    'prefetch_source': 'selection',
+                    'selection_key': str(
+                        selection_meta.get('key') or ''),
+                    'selection_kind': str(
+                        selection_meta.get('kind') or ''),
+                    'selection_event_at': int(
+                        selection_meta.get('t') or 0),
+                    'selection_event_script': str(
+                        selection_meta.get('script') or ''),
+                    'selection_event_index': int(
+                        selection_meta.get('index') or -1),
+                }
             render_log.log(
                 src=('user-voice' if is_user_voice else
                      ('gateway-cache' if gateway_cache_hit else 'prefetch')),
@@ -1379,7 +1717,11 @@ def main():
                 profile_source=profile_source(oid),
                 line_override_id=prompt_override_id(plan),
                 prompt_policy_version=plan.prompt_policy_version,
-                portrait_match=voice_match or info.get('portrait_match') or {})
+                portrait_match=voice_match or info.get('portrait_match') or {},
+                **selection_fields)
+            if selection_meta:
+                finish_selection_meta(
+                    job, 'completed', credits=usage['credits'])
             prefetch_label = prefetch_status_label(
                 is_user_voice, gateway_cache_hit)
             print('  [%s] %s' % (prefetch_label, text), flush=True)
@@ -1403,6 +1745,8 @@ def main():
         finally:
             if not retry_state['requeued']:
                 state['pf_pending'].discard(key)
+                finish_selection_meta(
+                    job, 'skipped', reason='task_not_completed')
 
     def prefetch_worker():
         while not pf_stop.is_set():
@@ -1424,14 +1768,15 @@ def main():
                     pf_state['active'] = max(0, pf_state['active'] - 1)
 
     def schedule_prefetch(script, idx, seq, safe_lookahead=0,
-                          confirmed_events=None, allow_unconfirmed=False):
+                          confirmed_events=None, allow_unconfirmed=False,
+                          remote_plan=_REMOTE_PLAN_UNSET):
         if args.prefetch <= 0 or not script:
             state['pf_window'].clear()
             return
-        seqs = state.get('by_script', {}).get(script) or []
-        remain = len([1 for j, _, _ in seqs if j > idx])
-        remote_plan = None
-        if hasattr(planner, 'prefetch_plan'):
+        seqs = list(state.get('by_script', {}).get(script) or [])
+        if remote_plan is _REMOTE_PLAN_UNSET:
+            remote_plan = None
+        if remote_plan is None and hasattr(planner, 'prefetch_plan'):
             scene_arts = (
                 (state.get('scene_art_to_oid') or {}).get(script) or {})
             remote_plan = planner.prefetch_plan({
@@ -1449,13 +1794,20 @@ def main():
                 'branch_lines': int(args.prefetch_branch_lines),
                 'branch_tail_lines': int(
                     args.prefetch_branch_tail_lines),
+                'script_variant': state.get(
+                    'script_variant') or text_normalizer.ZH_HANS,
             })
+        remote_plan = localize_prefetch_plan(
+            remote_plan,
+            state.get('script_variant') or text_normalizer.ZH_HANS)
         remote_by_index = server_prefetch_candidates(remote_plan)
         if remote_by_index is None:
             state['pf_window'].clear()
             print('  [预读暂停] 服务端图谱规划不可用，本次不回退旧预读',
                   flush=True)
             return
+        seqs = merge_prefetch_sequence_rows(seqs, remote_by_index)
+        remain = len([1 for j, _, _ in seqs if j > idx])
         window = set(remote_by_index)
         if args.prefetch_branches > 0 and isinstance(remote_plan, dict):
             print(
@@ -1531,7 +1883,8 @@ def main():
                 continue
             free_player_desc = (not (spk or '').strip()
                                 and str(art2 or '').strip().lower() == 'character')
-            learned_spk = (state.get('event_spk_by_text') or {}).get(t)
+            learned_spk = (
+                state.get('event_spk_by_text') or {}).get(clean_text(t))
             scene_override = (
                 state.get('scene_identity_overrides') or {}
             ).get((script, j))
@@ -1794,10 +2147,94 @@ def main():
             print('  [预读] %s #%d 是本场景最后一句，没有可用的分支头部'
                   % (script, idx), flush=True)
 
+    def schedule_selection_prefetch(event):
+        kind = str(event.get('kind') or '')
+        key = str(event.get('key') or '')
+        if not kind or not key:
+            return
+        pf_metrics.record_selection_event()
+        if args.prefetch <= 0 or args.prefetch_branches <= 0:
+            pf_metrics.record_selection_skipped('prefetch_disabled')
+            return
+        script = str(state.get('script') or '')
+        idx = int(state.get('idx') or -1)
+        if not script or idx < 0 or state.get('in_combat'):
+            pf_metrics.record_selection_skipped('no_active_scene')
+            return
+        family = 'dice' if kind.startswith('dice_') else 'menu'
+        dedup_key = (script, idx, family, key.casefold())
+        now = time.time()
+        seen = state.setdefault('selection_event_seen', {})
+        for old_key, old_at in list(seen.items()):
+            if now - float(old_at or 0.0) > 10.0:
+                seen.pop(old_key, None)
+        if dedup_key in seen:
+            pf_metrics.record_selection_skipped('duplicate_event')
+            return
+        seen[dedup_key] = now
+        plan_method = getattr(planner, 'prefetch_plan', None)
+        if plan_method is None:
+            pf_metrics.record_selection_skipped('server_unavailable')
+            return
+        scene_arts = (
+            (state.get('scene_art_to_oid') or {}).get(script) or {})
+        remote_plan = plan_method({
+            'script': script,
+            'current_index': idx,
+            'min_lines': 0,
+            'max_lines': 0,
+            'target_seconds': 0,
+            'safe_lookahead': 0,
+            'observed_art_roles': scene_arts,
+            'global_art_roles': state.get('event_art_to_oid') or {},
+            'role_speakers': state.get('observed_oid') or {},
+            'include_branch_heads': False,
+            'script_variant': state.get(
+                'script_variant') or text_normalizer.ZH_HANS,
+            'selection_key': key,
+            'selection_kind': kind,
+            'selection_only': True,
+        })
+        if not isinstance(remote_plan, dict):
+            pf_metrics.record_selection_skipped('server_unavailable')
+            return
+        remote_plan = localize_prefetch_plan(
+            remote_plan,
+            state.get('script_variant') or text_normalizer.ZH_HANS)
+        rows = remote_plan.get('selection_heads') or ()
+        metadata = remote_plan.get('selection_plan') or {}
+        if not rows:
+            reason = str(metadata.get('reason') or 'no_target')
+            pf_metrics.record_selection_skipped(reason)
+            print(
+                '  [选支预读跳过] %s #%d %s=%s reason=%s'
+                % (script, idx, kind, key, reason),
+                flush=True)
+            return
+        selection_meta = {
+            'key': key,
+            'kind': kind,
+            't': int(event.get('t') or 0),
+            'script': script,
+            'index': idx,
+        }
+        added = enqueue_branch_rows(
+            rows, state['seq'], script, selection_meta=selection_meta)
+        if added:
+            print(
+                '  [选支事件] %s #%d %s=%s -> %d 条预读'
+                % (script, idx, kind, key, added),
+                flush=True)
+
     def schedule_free_prefetch(text, seq, confirmed_events=None,
-                               allow_unconfirmed=False):
+                               allow_unconfirmed=False,
+                               following_override=_REMOTE_PLAN_UNSET):
         """Prefetch learned continuations for unindexed Free/Character lines."""
-        following = (state.get('free_next') or {}).get(clean_text(text)) or []
+        if following_override is _REMOTE_PLAN_UNSET:
+            following = (
+                (state.get('free_next') or {}).get(clean_text(text)) or [])
+        else:
+            following = list(following_override or [])
         if not following:
             return
         player_oid = role_from_speaker('赵活') or role_from_any('player')
@@ -1908,7 +2345,8 @@ def main():
             key = (job[0], job[1], job[2])
             if (job[-2] == state['pf_generation']
                     and job[0] == seq
-                    and (job[1] == '__free_character__'
+                    and (key in (state.get('pf_selection_pending') or {})
+                         or job[1] == '__free_character__'
                          or (job[1] == script
                              and (job[2] in window or job[2] == idx)))):
                 keep.append((priority, order, job))
@@ -1936,6 +2374,7 @@ def main():
                 break
         state['pf_pending'].clear()
         state['pf_deferred'].clear()
+        state['pf_selection_pending'].clear()
         state['pf_window'].clear()
         if drained or pending or deferred:
             print('  [预读清理] %s：清除 %d 条未完成任务'
@@ -2203,6 +2642,9 @@ def main():
                 scene_spk, scene_oid, scene_text, scene_confidence, inner_thought, \
                 prefetch_hint, event_seq = item
             cleaned = clean_text(text)
+            speech_source = clean_speech_text(text) or cleaned
+            state['script_variant'] = text_normalizer.script_variant(
+                speech_source)
             large_text = audio_effects.has_large_text_tag(text)
             small_text = audio_effects.has_small_text_tag(text)
             if not cleaned:
@@ -2298,7 +2740,7 @@ def main():
                 art_id=art_obj, face=face or None,
                 prev_spk=prev_spk, prev_text=prev_text,
                 free_player_desc=free_player_desc,
-                speech_text_source=cleaned,
+                speech_text_source=speech_source,
                 inner_thought=inner_thought,
                 large_text=large_text,
                 small_text=small_text)
@@ -3219,6 +3661,9 @@ def main():
                         if not txt:
                             continue
                         event_clean = clean_text(txt)
+                        state['script_variant'] = (
+                            text_normalizer.script_variant(
+                                clean_speech_text(txt) or event_clean))
                         cleaned2 = event_clean
                         art_raw = eo.get('art') or ''
                         scene_type = (eo.get('scene') or '').strip()
@@ -3265,6 +3710,101 @@ def main():
                             catalog,
                             state.get('event_art_to_oid') or {},
                             spk, art_obj)
+                        session_data = None
+                        remote_location = None
+                        remote_prefetch_plan = None
+                        remote_free_following = _REMOTE_PLAN_UNSET
+                        session_method = getattr(
+                            planner, 'session_plan', None)
+                        if (args.prefetch > 0 and not is_combat
+                                and session_method):
+                            recent_contexts = (
+                                state.get('recent_event_contexts') or [])
+                            if recent_contexts and event_time:
+                                last_context_time = int(
+                                    recent_contexts[-1].get('t') or 0)
+                                if (last_context_time
+                                        and event_time - last_context_time
+                                        > RECENT_EVENT_CONTEXT_MS):
+                                    recent_contexts = []
+                                else:
+                                    recent_contexts = [
+                                        row for row in recent_contexts
+                                        if not row.get('t')
+                                        or event_time - int(
+                                            row.get('t') or 0)
+                                        <= RECENT_EVENT_CONTEXT_MS
+                                    ]
+                            session_payload = {
+                                'text': cleaned2,
+                                'speaker': spk,
+                                'art_id': art_obj,
+                                'face': face,
+                                'scene': scene_type,
+                                'current_script': state.get('script') or '',
+                                'current_index': int(
+                                    state.get('idx') or -1),
+                                'recent_events': [
+                                    {
+                                        'text': row.get('text') or '',
+                                        'speaker': row.get('speaker') or '',
+                                        'art_id': row.get('art_id') or '',
+                                        'scene': row.get('scene') or '',
+                                    }
+                                    for row in recent_contexts
+                                ],
+                                'role_hint': role_hint or '',
+                                'observed_art_roles': (
+                                    (state.get('scene_art_to_oid') or {})
+                                    .get(state.get('script') or '') or {}),
+                                'global_art_roles': (
+                                    state.get('event_art_to_oid') or {}),
+                                'role_speakers': (
+                                    state.get('observed_oid') or {}),
+                                'min_lines': int(args.prefetch),
+                                'max_lines': int(args.prefetch_max),
+                                'target_seconds': float(
+                                    args.prefetch_seconds),
+                                'safe_lookahead': 0,
+                                'include_branch_heads': (
+                                    args.prefetch_branches > 0),
+                                'branch_max': int(args.prefetch_branches),
+                                'branch_lines': int(
+                                    args.prefetch_branch_lines),
+                                'branch_tail_lines': int(
+                                    args.prefetch_branch_tail_lines),
+                                'script_variant': (
+                                    state.get('script_variant')
+                                    or text_normalizer.ZH_HANS),
+                            }
+                            if not state.get('session_free_bootstrap_sent'):
+                                session_payload['free_followups'] = dict(
+                                    list(
+                                        (state.get('free_next') or {})
+                                        .items())[:1000])
+                            session_data = session_method(session_payload)
+                            if isinstance(session_data, dict):
+                                state['session_free_bootstrap_sent'] = True
+                                remote_prefetch_plan = (
+                                    session_data.get('prefetch_plan'))
+                                if not is_free_desc:
+                                    remote_location = (
+                                        scene_location_from_session(
+                                            session_data.get('location')))
+                                if is_free_desc:
+                                    free_plan = (
+                                        session_data.get('free_plan') or {})
+                                    if (isinstance(free_plan, dict)
+                                            and free_plan.get('status')
+                                            in ('ready', 'empty')):
+                                        remote_free_following = [
+                                            str(row.get('text') or '')
+                                            for row in (
+                                                free_plan.get('candidates')
+                                                or ())
+                                            if isinstance(row, dict)
+                                            and row.get('text')
+                                        ]
                         scene_spk = ''
                         scene_oid = None
                         scene_text = ''
@@ -3275,16 +3815,18 @@ def main():
                         # 定位到剧本位置；身份优先级由 IdentityResolver 统一决定。
                         scene_confidence = 0.0
                         if args.prefetch > 0 and not is_combat and not is_free_desc:
-                            location = locator.locate(
-                                cleaned2,
-                                current_script=state['script'],
-                                current_index=state['idx'],
-                                role_hint=role_hint,
-                                role_resolver=lambda name: role_from_learned_speaker(
-                                    catalog,
-                                    state.get('event_art_to_oid') or {},
-                                    name),
-                            )
+                            location = remote_location
+                            if not location or not location.script:
+                                location = locator.locate(
+                                    cleaned2,
+                                    current_script=state['script'],
+                                    current_index=state['idx'],
+                                    role_hint=role_hint,
+                                    role_resolver=lambda name: role_from_learned_speaker(
+                                        catalog,
+                                        state.get('event_art_to_oid') or {},
+                                        name),
+                                )
                             if not location or not location.script:
                                 location = locator.locate_sequence(
                                     [
@@ -3428,7 +3970,17 @@ def main():
                                             prefetch_validation.route_trusted(
                                                 location.script,
                                                 location.confidence,
-                                                location.ambiguous)))
+                                                location.ambiguous)),
+                                        remote_plan=(
+                                            remote_prefetch_plan
+                                            if remote_location
+                                            and remote_location.script
+                                            == location.script
+                                            and remote_location.index
+                                            == location.index
+                                            and isinstance(
+                                                remote_prefetch_plan, dict)
+                                            else _REMOTE_PLAN_UNSET))
 
                         if args.prefetch > 0:
                             confirm_deferred_prefetch(
@@ -3440,7 +3992,18 @@ def main():
                                 schedule_free_prefetch(
                                     cleaned2, state['seq'],
                                     confirmed_events=future_events,
-                                    allow_unconfirmed=True)
+                                    allow_unconfirmed=True,
+                                    following_override=(
+                                        remote_free_following))
+                        state['recent_event_contexts'] = (
+                            remember_recent_event_context(
+                                state.get('recent_event_contexts') or [],
+                                event_time,
+                                event_clean,
+                                speaker=spk,
+                                art_id=art_obj,
+                                scene=scene_type,
+                            ))
 
                         arrival_seq['n'] += 1
                         q.put((spk, txt, eo.get('t', 0) / 1000.0, face,
@@ -3526,6 +4089,13 @@ def main():
                             print('  [战斗预排] %s %s' % (b_disp or '旁白', btxt[:14]), flush=True)
                 except Exception:
                     pass
+
+            try:
+                for branch_event in branch_event_watcher.poll():
+                    schedule_selection_prefetch(branch_event)
+            except Exception as exc:
+                print('  [选支事件] 处理失败：%s' % str(exc)[:100],
+                      flush=True)
 
             time.sleep(0.05)
             if args.verbose and time.time() - hb['t'] > 15:
