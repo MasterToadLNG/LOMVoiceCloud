@@ -168,6 +168,35 @@ def _product_file_summary(app_root):
     return rows
 
 
+def _bepinex_plugin_inventory(game_path, max_files=128):
+    """List installed plugin DLLs with relative paths and content hashes."""
+    if not game_path:
+        return []
+    plugin_root = Path(game_path) / 'BepInEx' / 'plugins'
+    if not plugin_root.is_dir():
+        return []
+    try:
+        candidates = sorted(
+            plugin_root.rglob('*.dll'),
+            key=lambda path: str(
+                path.relative_to(plugin_root)).replace('\\', '/').lower())
+    except Exception:
+        return []
+    rows = []
+    for path in candidates[:max_files]:
+        try:
+            if not path.is_file():
+                continue
+            rows.append({
+                'path': path.relative_to(plugin_root).as_posix(),
+                'bytes': path.stat().st_size,
+                'sha256': _file_digest(path),
+            })
+        except Exception:
+            continue
+    return rows
+
+
 def _copy_optional_file(archive, source, arcname):
     source = Path(source)
     if not source.is_file():
@@ -216,6 +245,7 @@ def export_bundle(
         (str(game_path or ''), '<GAME_DIR>'),
         (str(Path.home()), '<USER_PROFILE>'),
     ], key=lambda item: len(item[0]), reverse=True)
+    bepinex_plugins = _bepinex_plugin_inventory(game_path)
     summary = {
         'created_at': datetime.now().isoformat(timespec='seconds'),
         'product_version': str(product_version),
@@ -236,6 +266,12 @@ def export_bundle(
         'gateway_configured': bool(str(gateway_url or '').strip()),
         'gateway_host_sha256': privacy.gateway_fingerprint(gateway_url),
         'bepinex': bepinex_state,
+        'bepinex_plugins': bepinex_plugins,
+        'mod_compatibility': {
+            'lomassistant_detected': any(
+                'lomassistant' in str(row.get('path') or '').lower()
+                for row in bepinex_plugins),
+        },
         'plugin_runtime': plugin_state,
         'product_files': _product_file_summary(app_root),
     }
@@ -244,7 +280,8 @@ def export_bundle(
         '活侠传云端配音诊断包\r\n'
         '========================\r\n\r\n'
         '本压缩包用于定位安装、更新、插件加载、配音音色和缓存问题。\r\n'
-        '包含：产品版本、脱敏运行状态、缓存技术记录、产品关键文件哈希。\r\n\r\n'
+        '包含：产品版本、脱敏运行状态、BepInEx 插件清单、Hook 状态、'
+        '缓存技术记录和产品关键文件哈希。\r\n\r\n'
         '不包含：config.json、邀请码、Breeze API Key、用户密钥、'
         '完整台词、说话人、本机绝对路径和原始游戏日志。\r\n'
         '请仅通过私密安全报告或私下渠道发送诊断包。\r\n'

@@ -10,10 +10,10 @@ using UnityEngine;
 
 namespace LomVoice
 {
-    [BepInPlugin("com.lom.voicespy", "LOM Voice Spy", "0.1.1")]
+    [BepInPlugin("com.lom.voicespy", "LOM Voice Spy", "0.1.2")]
     public class VoiceSpy : BaseUnityPlugin
     {
-        const string PluginVersion = "0.1.1";
+        const string PluginVersion = "0.1.2";
         static readonly object _lock = new object();
         static readonly Queue<string> _queue = new Queue<string>();
         static readonly AutoResetEvent _signal = new AutoResetEvent(false);
@@ -24,6 +24,12 @@ namespace LomVoice
         static int _debugCount = 0;
         static StreamWriter _lookSw;
         static string _lookPath;
+        static string _dataDir;
+        static string _startedAt;
+        static readonly Dictionary<string, string> _hookResults = new Dictionary<string, string>();
+        static readonly object _runtimeLock = new object();
+        static int _lomAssistantSeen = 0;
+        static int _speechAdapterHits = 0;
         static string _lastText = null;
         static DateTime _lastAt = DateTime.MinValue;
         static FieldInfo _nameTextField;
@@ -79,15 +85,8 @@ namespace LomVoice
                 _planPath = Path.Combine(dir, "battle_plan.jsonl");
                 _planSw = new StreamWriter(new FileStream(_planPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
                 _planSw.AutoFlush = true;
-                string runtimePath = Path.Combine(dir, "plugin_runtime.json");
-                string safeDir = dir.Replace("\\", "\\\\").Replace("\"", "\\\"");
-                File.WriteAllText(
-                    runtimePath,
-                    "{\"version\":\"" + PluginVersion + "\",\"pid\":"
-                    + System.Diagnostics.Process.GetCurrentProcess().Id
-                    + ",\"started_at\":\"" + DateTime.UtcNow.ToString("o")
-                    + "\",\"data_dir\":\"" + safeDir + "\"}",
-                    new UTF8Encoding(false));
+                _dataDir = dir;
+                _startedAt = DateTime.UtcNow.ToString("o");
                 if (_debugEnabled)
                 {
                     _lookPath = Path.Combine(dir, "lookahead.jsonl");
@@ -99,11 +98,19 @@ namespace LomVoice
                 _writer.Start();
                 Logger.LogInfo("[LomVoice] ready -> " + _path);
                 Patch();
+                WriteRuntimeStatus(dir);
+                Invoke("RefreshRuntimeStatus", 2f);
             }
             catch (Exception e)
             {
                 Logger.LogError("[LomVoice] init failed: " + e);
             }
+        }
+
+        void RefreshRuntimeStatus()
+        {
+            try { WriteRuntimeStatus(_dataDir); }
+            catch { }
         }
 
         void OnDestroy()
@@ -162,6 +169,161 @@ namespace LomVoice
             }
         }
 
+        static readonly string[] TriggerHintLabels = new string[] {
+            "可触发：", "可觸發：", "Can trigger:", "発生可能：", "발생 가능:"
+        };
+
+        static bool DetectLomAssistant()
+        {
+            if (_lomAssistantSeen == 1) return true;
+            try
+            {
+                Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+                for (int i = 0; i < assemblies.Length; i++)
+                {
+                    Assembly asm = assemblies[i];
+                    string name = asm.GetName().Name ?? "";
+                    if (name.Equals("LOMAssistant", StringComparison.OrdinalIgnoreCase)
+                            || name.StartsWith("LOMAssistant.", StringComparison.OrdinalIgnoreCase)
+                            || asm.GetType("LOMAssistant.LOMAssistantPlugin", false) != null)
+                    {
+                        _lomAssistantSeen = 1;
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        static bool IsTriggerHintSuffix(string suffix)
+        {
+            if (string.IsNullOrEmpty(suffix) || suffix.Length < 3) return false;
+            char open = suffix[0];
+            char close = suffix[suffix.Length - 1];
+            if (!((open == '(' && (close == ')' || close == '）'))
+                    || (open == '（' && (close == ')' || close == '）'))))
+                return false;
+            string inner = suffix.Substring(1, suffix.Length - 2).TrimStart();
+            while (inner.StartsWith("<", StringComparison.Ordinal))
+            {
+                int end = inner.IndexOf('>');
+                if (end <= 0) break;
+                inner = inner.Substring(end + 1).TrimStart();
+            }
+            for (int i = 0; i < TriggerHintLabels.Length; i++)
+            {
+                if (inner.StartsWith(
+                        TriggerHintLabels[i],
+                        StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        static string RemoveTrailingLomAssistantHint(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return raw;
+            string value = raw.TrimEnd();
+            int ascii = value.LastIndexOf('(');
+            int wide = value.LastIndexOf('（');
+            int start = Math.Max(ascii, wide);
+            while (start > 0)
+            {
+                string suffix = value.Substring(start);
+                if (IsTriggerHintSuffix(suffix))
+                {
+                    string cleaned = value.Substring(0, start).TrimEnd();
+                    if (cleaned.Length > 0) return cleaned;
+                }
+                ascii = value.LastIndexOf('(', start - 1);
+                wide = value.LastIndexOf('（', start - 1);
+                start = Math.Max(ascii, wide);
+            }
+            return raw;
+        }
+
+        static string SpeechCaptureText(string raw)
+        {
+            if (string.IsNullOrEmpty(raw) || !DetectLomAssistant()) return raw;
+            string cleaned = RemoveTrailingLomAssistantHint(raw);
+            if (!string.Equals(cleaned, raw, StringComparison.Ordinal))
+            {
+                int hits = Interlocked.Increment(ref _speechAdapterHits);
+                if (hits == 1)
+                {
+                    try { WriteRuntimeStatus(_dataDir); }
+                    catch { }
+                }
+            }
+            return cleaned;
+        }
+
+        static void RecordHook(string target, string status)
+        {
+            lock (_hookResults)
+            {
+                _hookResults[target] = status;
+            }
+        }
+
+        static bool VerifyHook(Harmony h, MethodBase target)
+        {
+            try
+            {
+                Patches info = Harmony.GetPatchInfo(target);
+                if (info == null || info.Owners == null) return false;
+                foreach (string owner in info.Owners)
+                {
+                    if (owner == h.Id) return true;
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        static void WriteRuntimeStatus(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return;
+            int ok = 0;
+            StringBuilder sb = new StringBuilder(640);
+            sb.Append("{\"version\":\"").Append(PluginVersion);
+            sb.Append("\",\"pid\":")
+                .Append(System.Diagnostics.Process.GetCurrentProcess().Id);
+            sb.Append(",\"started_at\":\"").Append(Escape(_startedAt));
+            sb.Append("\",\"data_dir\":\"").Append(Escape(dir));
+            sb.Append("\",\"hooks\":{");
+            lock (_hookResults)
+            {
+                bool first = true;
+                foreach (KeyValuePair<string, string> pair in _hookResults)
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    sb.Append('"').Append(Escape(pair.Key)).Append("\":\"")
+                        .Append(Escape(pair.Value)).Append('"');
+                    if (pair.Value == "patched") ok++;
+                }
+            }
+            sb.Append("},\"hook_ok\":").Append(ok);
+            sb.Append(",\"hook_total\":").Append(_hookResults.Count);
+            sb.Append(",\"lomassistant_detected\":")
+                .Append(DetectLomAssistant() ? "true" : "false");
+            sb.Append(",\"text_adapters\":[\"lomassistant_trigger_hint_v1\"]");
+            sb.Append(",\"speech_adapter_hits\":").Append(_speechAdapterHits);
+            sb.Append('}');
+            string runtimePath = Path.Combine(dir, "plugin_runtime.json");
+            lock (_runtimeLock)
+            {
+                File.WriteAllText(
+                    runtimePath, sb.ToString(), new UTF8Encoding(false));
+            }
+        }
+
         static void Patch()
         {
             Harmony h = new Harmony("com.lom.voicespy");
@@ -179,6 +341,9 @@ namespace LomVoice
                 n += PatchScript(h, "MoonSharp.Interpreter.Script:LoadString");
             }
             Instance.Logger.LogInfo("[LomVoice] hooks installed: " + n);
+            if (n < 6)
+                Instance.Logger.LogWarning(
+                    "[LomVoice] required hooks incomplete, see plugin_runtime.json");
         }
 
         static VoiceSpy Instance
@@ -197,13 +362,20 @@ namespace LomVoice
             try
             {
                 MethodInfo target = AccessTools.Method(spec);
-                if (target == null) return 0;
+                if (target == null)
+                {
+                    RecordHook(spec, "method_not_found");
+                    return 0;
+                }
                 MethodInfo post = typeof(VoiceSpy).GetMethod("PoolPostfix", BindingFlags.Static | BindingFlags.NonPublic);
                 InvokePatch(h, target, new HarmonyMethod(post));
-                return 1;
+                bool ok = VerifyHook(h, target);
+                RecordHook(spec, ok ? "patched" : "patch_not_verified");
+                return ok ? 1 : 0;
             }
             catch (Exception e)
             {
+                RecordHook(spec, "failed:" + e.Message);
                 Debug.LogWarning("[LomVoice] patch " + spec + " failed: " + e.Message);
                 return 0;
             }
@@ -277,13 +449,20 @@ namespace LomVoice
             try
             {
                 MethodInfo target = AccessTools.Method(spec);
-                if (target == null) return 0;
+                if (target == null)
+                {
+                    RecordHook(spec, "method_not_found");
+                    return 0;
+                }
                 MethodInfo post = typeof(VoiceSpy).GetMethod("PlanPostfix", BindingFlags.Static | BindingFlags.NonPublic);
                 InvokePatch(h, target, new HarmonyMethod(post));
-                return 1;
+                bool ok = VerifyHook(h, target);
+                RecordHook(spec, ok ? "patched" : "patch_not_verified");
+                return ok ? 1 : 0;
             }
             catch (Exception e)
             {
+                RecordHook(spec, "failed:" + e.Message);
                 Debug.LogWarning("[LomVoice] patch " + spec + " failed: " + e.Message);
                 return 0;
             }
@@ -379,13 +558,20 @@ namespace LomVoice
             try
             {
                 MethodInfo target = AccessTools.Method(spec);
-                if (target == null) return 0;
+                if (target == null)
+                {
+                    RecordHook(spec, "method_not_found");
+                    return 0;
+                }
                 MethodInfo post = typeof(VoiceSpy).GetMethod("BattlePostfix", BindingFlags.Static | BindingFlags.NonPublic);
                 InvokePatch(h, target, new HarmonyMethod(post));
-                return 1;
+                bool ok = VerifyHook(h, target);
+                RecordHook(spec, ok ? "patched" : "patch_not_verified");
+                return ok ? 1 : 0;
             }
             catch (Exception e)
             {
+                RecordHook(spec, "failed:" + e.Message);
                 Debug.LogWarning("[LomVoice] patch " + spec + " failed: " + e.Message);
                 return 0;
             }
@@ -419,13 +605,20 @@ namespace LomVoice
             try
             {
                 MethodInfo target = AccessTools.Method(spec);
-                if (target == null) return 0;
+                if (target == null)
+                {
+                    RecordHook(spec, "method_not_found");
+                    return 0;
+                }
                 MethodInfo pre = typeof(VoiceSpy).GetMethod("Postfix", BindingFlags.Static | BindingFlags.NonPublic);
                 InvokePatch(h, target, new HarmonyMethod(pre));
-                return 1;
+                bool ok = VerifyHook(h, target);
+                RecordHook(spec, ok ? "patched" : "patch_not_verified");
+                return ok ? 1 : 0;
             }
             catch (Exception e)
             {
+                RecordHook(spec, "failed:" + e.Message);
                 Debug.LogWarning("[LomVoice] patch " + spec + " failed: " + e.Message);
                 return 0;
             }
@@ -461,6 +654,8 @@ namespace LomVoice
             {
                 if (text == null) return;
                 text = text.Trim();
+                if (text.Length == 0) return;
+                text = SpeechCaptureText(text);
                 if (text.Length == 0) return;
 
                 DateTime now = DateTime.UtcNow;
