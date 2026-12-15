@@ -2,6 +2,7 @@
 """Validate prefetch candidates against actual incoming dialogue."""
 import re
 
+import text_normalizer
 
 def event_art(event):
     art = str((event or {}).get('art') or '')
@@ -15,7 +16,7 @@ def dialogue_key(value):
     Whitespace and punctuation can differ between the scene index and the
     plugin event stream; the spoken text itself must still match exactly.
     """
-    text = str(value or '').replace('\\n', ' ')
+    text = text_normalizer.simplify(str(value or '')).replace('\\n', ' ')
     text = re.sub(r'[\s，。！？!?；;：:、,.…—─]+', '', text)
     return text
 

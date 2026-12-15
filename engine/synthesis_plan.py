@@ -31,3 +31,4 @@ class SynthesisPlan:
     platform_cache_key: str = ''
     platform_cache_bytes: int = 0
     platform_cache_duration: float = 0.0
+    script_variant: str = 'zh-Hans'

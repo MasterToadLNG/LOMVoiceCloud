@@ -6,15 +6,18 @@ using System.Text;
 using System.Threading;
 using System.Runtime.CompilerServices;
 using BepInEx;
+#if BEPINEX6
+using BepInEx.Unity.Mono;
+#endif
 using HarmonyLib;
 using UnityEngine;
 
 namespace LomVoice
 {
-    [BepInPlugin("com.lom.voicespy", "LOM Voice Spy", "0.1.5")]
+    [BepInPlugin("com.lom.voicespy", "LOM Voice Spy", "0.1.6")]
     public class VoiceSpy : BaseUnityPlugin
     {
-        const string PluginVersion = "0.1.5";
+        const string PluginVersion = "0.1.6";
         static readonly object _lock = new object();
         static readonly Queue<string> _queue = new Queue<string>();
         static readonly AutoResetEvent _signal = new AutoResetEvent(false);

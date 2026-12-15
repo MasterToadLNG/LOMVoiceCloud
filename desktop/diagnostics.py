@@ -12,6 +12,8 @@ import sys
 import time
 import zipfile
 
+import compatibility_matrix
+import maintenance_metrics
 import privacy
 
 
@@ -246,6 +248,10 @@ def export_bundle(
         (str(Path.home()), '<USER_PROFILE>'),
     ], key=lambda item: len(item[0]), reverse=True)
     bepinex_plugins = _bepinex_plugin_inventory(game_path)
+    maintenance = maintenance_metrics.summarize(
+        user_data_dir, max_records=200)
+    maintenance.get('log', {}).pop('last_error', None)
+    compatibility = compatibility_matrix.runtime_match(bepinex_state)
     summary = {
         'created_at': datetime.now().isoformat(timespec='seconds'),
         'product_version': str(product_version),
@@ -273,6 +279,11 @@ def export_bundle(
                 for row in bepinex_plugins),
         },
         'plugin_runtime': plugin_state,
+        'maintenance': maintenance,
+        'compatibility': {
+            'matrix_version': compatibility_matrix.MATRIX_VERSION,
+            'current': compatibility,
+        },
         'product_files': _product_file_summary(app_root),
     }
     summary = _replace_local_paths(_sanitize(summary), replacements)

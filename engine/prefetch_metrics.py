@@ -18,6 +18,15 @@ class PrefetchMetrics:
         self.completed = 0
         self.failed = 0
         self.miss_reasons = {}
+        self.selection_events = 0
+        self.selection_planned = 0
+        self.selection_estimated_credits = 0.0
+        self.selection_completed = 0
+        self.selection_actual_credits = 0.0
+        self.selection_canceled = 0
+        self.selection_canceled_credits = 0.0
+        self.selection_failed = 0
+        self.selection_skipped = {}
 
     def record_planned(self, confirmed=False):
         with self._lock:
@@ -57,6 +66,38 @@ class PrefetchMetrics:
         with self._lock:
             self.miss_reasons[reason] = self.miss_reasons.get(reason, 0) + 1
 
+    def record_selection_event(self):
+        with self._lock:
+            self.selection_events += 1
+
+    def record_selection_planned(self, credits=0.0):
+        with self._lock:
+            self.selection_planned += 1
+            self.selection_estimated_credits += max(
+                0.0, float(credits or 0.0))
+
+    def record_selection_completed(self, credits=0.0):
+        with self._lock:
+            self.selection_completed += 1
+            self.selection_actual_credits += max(
+                0.0, float(credits or 0.0))
+
+    def record_selection_canceled(self, credits=0.0):
+        with self._lock:
+            self.selection_canceled += 1
+            self.selection_canceled_credits += max(
+                0.0, float(credits or 0.0))
+
+    def record_selection_failed(self):
+        with self._lock:
+            self.selection_failed += 1
+
+    def record_selection_skipped(self, reason=''):
+        reason = str(reason or 'unknown')
+        with self._lock:
+            self.selection_skipped[reason] = (
+                self.selection_skipped.get(reason, 0) + 1)
+
     def snapshot(self):
         with self._lock:
             return {
@@ -74,16 +115,32 @@ class PrefetchMetrics:
                 'completed': self.completed,
                 'failed': self.failed,
                 'miss_reasons': dict(self.miss_reasons),
+                'selection': {
+                    'events': self.selection_events,
+                    'planned': self.selection_planned,
+                    'estimated_credits': self.selection_estimated_credits,
+                    'completed': self.selection_completed,
+                    'actual_credits': self.selection_actual_credits,
+                    'canceled': self.selection_canceled,
+                    'canceled_credits': self.selection_canceled_credits,
+                    'failed': self.selection_failed,
+                    'skipped': dict(self.selection_skipped),
+                },
             }
 
     def format(self):
         data = self.snapshot()
         reasons = ', '.join(
             '%s=%d' % item for item in sorted(data['miss_reasons'].items()))
+        selection = data['selection']
+        selection_skipped = ', '.join(
+            '%s=%d' % item
+            for item in sorted(selection['skipped'].items()))
         return (
             '计划 %d（确认 %d / 预测 %d） | 待确认 %d | 当前句跳过 %d | '
             '取消 %d（提交前 %d / 提交后 %d） | 完成 %d | 失败 %d | '
-            '预计浪费 %.2f 积分 | 未命中原因 [%s]'
+            '预计浪费 %.2f 积分 | 选支 %d/计划%d/完成%d/实际%.2f积分'
+            '/取消%d/失败%d/跳过[%s] | 未命中原因 [%s]'
             % (
                 data['planned'], data['confirmed'], data['predicted'],
                 data['deferred'], data['current_skipped'],
@@ -91,6 +148,9 @@ class PrefetchMetrics:
                 data['canceled_before_submit'],
                 data['canceled_after_submit'], data['completed'],
                 data['failed'], data['canceled_after_submit_credits'],
-                reasons or '-'
+                selection['events'], selection['planned'],
+                selection['completed'], selection['actual_credits'],
+                selection['canceled'], selection['failed'],
+                selection_skipped or '-', reasons or '-'
             )
         )

@@ -170,32 +170,15 @@ def face_style(face=None):
     version = 'F5'
     return version + ':' + f
 
-_conv = None
-
-
 def norm_text(text):
     """繁体转简体：战斗数据用繁体、剧本用简体，统一后才能共用缓存。"""
-    global _conv
     if not text:
         return text
-    if _conv is None:
-        try:
-            from opencc import OpenCC
-            _conv = OpenCC('t2s')
-        except Exception:
-            try:
-                import zhconv
-                _conv = zhconv
-            except Exception:
-                _conv = False
     try:
-        if _conv is False:
-            return text
-        if hasattr(_conv, 'convert'):
-            return _conv.convert(text, 'zh-cn') if _conv.__class__.__name__ == 'module' else _conv.convert(text)
+        from text_normalizer import simplify
+        return simplify(text)
     except Exception:
         return text
-    return text
 
 
 def readable_filename(speaker, text, key):

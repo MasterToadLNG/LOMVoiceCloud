@@ -9,6 +9,7 @@ import time
 from types import SimpleNamespace
 
 from synthesis_plan import SynthesisPlan
+import text_normalizer
 
 
 class RemotePlanner:
@@ -27,6 +28,7 @@ class RemotePlanner:
         self._cache_ttl = max(1.0, float(
             os.environ.get('HUOXIA_PLAN_CACHE_TTL', '15')))
         self._cache_limit = 5000
+        self._session_plan_supported = None
 
     def _cache_key(self, payload):
         manifest_version = str(
@@ -60,6 +62,10 @@ class RemotePlanner:
               prev_spk='', prev_text='', free_player_desc=False,
               speech_text_source=None, lookup_text=None,
               inner_thought=False, large_text=False, small_text=False):
+        speech_source = (
+            text if speech_text_source is None else speech_text_source)
+        source_script_variant = text_normalizer.script_variant(speech_source)
+        script_variant = text_normalizer.ZH_HANS
         payload = {
             'text': text,
             'speaker': speaker or '',
@@ -74,6 +80,7 @@ class RemotePlanner:
             'small_text': bool(small_text),
             'speech_text_source': speech_text_source,
             'lookup_text': lookup_text,
+            'script_variant': source_script_variant,
             'user_voice_matches': self.user_voice_matches,
             'user_account_fingerprint': self.user_account_fingerprint,
         }
@@ -147,6 +154,7 @@ class RemotePlanner:
             platform_cache_bytes=int(platform_cache.get('bytes') or 0),
             platform_cache_duration=float(
                 platform_cache.get('duration') or 0.0),
+            script_variant=text_normalizer.ZH_HANS,
         )
 
     def prefetch_plan(self, payload):
@@ -160,3 +168,22 @@ class RemotePlanner:
             if self.strict:
                 return None
             return None
+
+    def session_plan(self, payload):
+        """Use the combined 0.16 endpoint, or return None for legacy servers."""
+        if self._session_plan_supported is False:
+            return None
+        method = getattr(self.gateway, 'session_plan', None)
+        if method is None:
+            self._session_plan_supported = False
+            return None
+        try:
+            result = method(payload)
+        except Exception as exc:
+            if getattr(exc, 'status_code', None) in (404, 405):
+                self._session_plan_supported = False
+            return None
+        if not isinstance(result, dict):
+            return None
+        self._session_plan_supported = True
+        return result

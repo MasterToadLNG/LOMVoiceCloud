@@ -2,11 +2,15 @@
 """Learn lookahead for Free/Character descriptions from observed events."""
 
 
-def _is_free_character(event):
+def is_free_character(event):
     scene = str(event.get('scene') or '').strip().lower()
     speaker = str(event.get('speaker') or '').strip()
-    art = str(event.get('art') or '').lower()
-    return scene == 'free' and not speaker and 'obj=character' in art
+    art = str(event.get('art') or event.get('art_id') or '').lower()
+    return (scene == 'free' and not speaker
+            and ('obj=character' in art or art == 'character'))
+
+
+_is_free_character = is_free_character
 
 
 def build_next_map(events, normalize):
