@@ -61,6 +61,7 @@ import credit_meter
 import user_credit_meter
 import console_style
 import local_regenerate
+import playback_speed
 import playback_control
 import single_instance
 from gateway_engine import (
@@ -2050,6 +2051,17 @@ def main():
             return player.play(
                 fade(arr, FADE_MS, eng.sr), playback_cancel)
 
+    def apply_playback_speed(arr):
+        speed = runtime_paths.playback_speed()
+        if abs(speed - 1.0) < 0.005:
+            return arr
+        try:
+            return playback_speed.change_speed(arr, speed, eng.sr)
+        except Exception as exc:
+            print('  [语速处理失败] %.2fx：%s，使用原速播放'
+                  % (speed, str(exc)[:70]), flush=True)
+            return arr
+
     def skip_combat_talk(scene_name, text, art=''):
         if not combat_filter.should_skip_combat_talk(
                 scene_name, text, state.get('combat_skip_texts') or set(), art):
@@ -2366,6 +2378,7 @@ def main():
                         data, _ = sf.read(path, dtype='float32')
                         if data.ndim > 1:
                             data = data.mean(axis=1)
+                        data = apply_playback_speed(data)
                         data = audio_effects.process_for_playback(
                             data.astype(np.float32), eng.sr, effect, text=cleaned)
                         data = audio_effects.apply_output_gain(
@@ -2695,7 +2708,8 @@ def main():
             if player and not cancel.is_set():
                 try:
                     play_arr = audio_effects.process_for_playback(
-                        arr, eng.sr, effect, text=cleaned)
+                        apply_playback_speed(arr),
+                        eng.sr, effect, text=cleaned)
                     play_arr = audio_effects.apply_output_gain(
                         play_arr, runtime_paths.playback_volume_percent())
                     play_wave(play_arr)
@@ -2994,7 +3008,8 @@ def main():
                     effect = snapshot.get('playback_effect') or {}
                     try:
                         play_arr = audio_effects.process_for_playback(
-                            arr, eng.sr, effect,
+                            apply_playback_speed(arr),
+                            eng.sr, effect,
                             text=snapshot.get('text') or '')
                         play_arr = audio_effects.apply_output_gain(
                             play_arr,
