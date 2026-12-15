@@ -38,6 +38,18 @@ import audio_player
 import project_info as project_info_content
 
 
+BREEZE_INVITE_URL = 'https://breezeblue.ai/zh?code=JLANPM'
+USER_VOICE_GUIDE = (
+    '填写自己的 Breeze API Key，扫描同名个人音色后启用，'
+    '使用个人账号积分；Key 仅保存在本机，不上传平台网关。\n\n'
+    '创建规则：在 Breeze 用“语音设计”或“声音克隆”创建并保存个人音色。'
+    '想替换哪个角色，就将音色命名为该角色的标准中文名；'
+    '只忽略空格、全半角和大小写，不要添加前后缀。'
+    '保存后创建 API Key，在本页填写并点击“扫描同名音色”；'
+    '配音运行中需重启后生效。同名个人音色重复时会跳过。\n\n'
+    '个人音色只替换对应角色，不影响共用其他声线的角色。')
+
+
 def format_invite_validity(expires_at, now=None):
     try:
         expires_at = int(expires_at or 0)
@@ -392,6 +404,22 @@ class VoiceApp:
         ttk.Label(
             user_voice_frame, textvariable=self.user_credit_var,
             foreground='#555').pack(anchor='w', pady=(2, 0))
+        guide_frame = ttk.LabelFrame(
+            user_voice_page, text='创建与匹配规则', padding=10)
+        guide_frame.pack(fill='x', pady=(10, 0))
+        ttk.Label(
+            guide_frame, text=USER_VOICE_GUIDE, justify='left',
+            wraplength=680).pack(anchor='w')
+        invite_row = ttk.Frame(guide_frame)
+        invite_row.pack(fill='x', pady=(8, 0))
+        ttk.Label(invite_row, text='Breeze 邀请链接：').pack(side='left')
+        invite_link = ttk.Label(
+            invite_row, text=BREEZE_INVITE_URL, cursor='hand2',
+            foreground='#1769aa')
+        invite_link.pack(side='left')
+        invite_link.bind(
+            '<Button-1>',
+            lambda _event: self._open_project_link(BREEZE_INVITE_URL))
 
         log_tools = ttk.Frame(log_page)
         log_tools.pack(fill='x', pady=(0, 6))
