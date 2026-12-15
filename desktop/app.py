@@ -33,6 +33,7 @@ import playback_control
 import compatibility_matrix
 import maintenance_metrics
 import localization
+import ui_theme
 from gateway_client import InviteCodeError, verify_connection
 import user_voice
 import user_credit_meter
@@ -288,6 +289,8 @@ class VoiceApp:
         config = runtime_paths.load_config()
         self.ui_language = localization.detect_language(
             config, os.environ)
+        self.ui_theme = ui_theme.detect_theme(config, os.environ)
+        self._theme_palette = dict(ui_theme.THEMES[self.ui_theme])
         _current_ui_language = self.ui_language
         self._ui_text_sources = {}
         self._ui_tab_sources = []
@@ -297,8 +300,8 @@ class VoiceApp:
         self.compatibility_result = {}
         self.maintenance_summary = {}
         self.root.title(self._localize('活侠传云端配音'))
-        self.root.geometry('900x700')
-        self.root.minsize(760, 620)
+        self.root.geometry('1120x780')
+        self.root.minsize(960, 680)
 
         product_mode = runtime_paths.product_mode()
         self.product_mode = product_mode
@@ -324,20 +327,20 @@ class VoiceApp:
         self.output_device_var = tk.StringVar(
             value=self._localize('自动（系统默认）'))
         self.output_device_status_var = self._ui_var(
-            value='播放设备：自动（系统默认）')
+            value='正在使用系统默认输出')
         self.testing_output_device = False
         self.volume_var = tk.DoubleVar(
             value=runtime_paths.playback_volume_percent())
         self.volume_text_var = self._ui_var(
-            value='整体配音音量：%d%%'
+            value='%d%%'
             % runtime_paths.playback_volume_percent())
         self._volume_save_after = None
         speed = runtime_paths.playback_speed()
         self.playback_speed_var = tk.DoubleVar(value=speed)
         self.playback_speed_text_var = self._ui_var(
-            value=format_playback_speed(speed))
+            value='%.2fx' % speed)
         self._speed_save_after = None
-        self.runtime_var = self._ui_var(value='运行组件：请选择游戏目录')
+        self.runtime_var = self._ui_var(value='请选择游戏目录')
         self.compatibility_var = self._ui_var(
             value='兼容矩阵：等待选择游戏目录')
         self.status_var = self._ui_var(value='未连接')
@@ -389,8 +392,11 @@ class VoiceApp:
         self.reporting_problem = False
         self.ui_language_var = tk.StringVar(
             value=localization.language_label(self.ui_language))
+        self.ui_theme_var = tk.StringVar(
+            value=ui_theme.theme_label(self.ui_theme))
 
         self._build()
+        self._apply_theme_visuals()
         self._apply_interface_language()
         self._refresh_runtime_status()
         self._refresh_maintenance_status()
@@ -448,11 +454,58 @@ class VoiceApp:
         self.root.title(self._localize('活侠传云端配音'))
         self._apply_static_localization()
         self._refresh_output_device_language()
+        self._refresh_theme_selector_language()
         for variable in self._localized_vars:
             variable.refresh_language()
         self._render_project_info(
             self.project_info_payload, self.project_info_source)
         self._render_log_display()
+
+    def _apply_theme_visuals(self):
+        palette = ui_theme.apply_ttk_theme(self.root, self.ui_theme)
+        self._theme_palette = palette
+        if hasattr(self, 'log'):
+            self.log.configure(
+                background=palette['log_bg'],
+                foreground=palette['log_fg'])
+            self.log.tag_configure(
+                'current',
+                background=palette['log_current_bg'],
+                foreground=palette['log_current_fg'],
+                font=('Consolas', 9, 'bold'))
+        if hasattr(self, 'project_info_text'):
+            self.project_info_text.configure(
+                background=palette['project_bg'],
+                foreground=palette['project_fg'])
+            self.project_info_text.tag_configure(
+                'meta', foreground=palette['muted'], spacing3=10)
+            self.project_info_text.tag_configure(
+                'link', foreground=palette['link'], underline=True)
+        if hasattr(self, 'invite_link'):
+            self.invite_link.configure(foreground=palette['link'])
+        self._refresh_theme_selector_language()
+
+    def _refresh_theme_selector_language(self):
+        if not hasattr(self, 'ui_theme_combo'):
+            return
+        self.ui_theme_combo.configure(values=[
+            self._localize(label)
+            for label, _theme in ui_theme.THEME_LABELS
+        ])
+        self.ui_theme_var.set(
+            self._localize(ui_theme.theme_label(self.ui_theme)))
+
+    def _change_ui_theme(self, _event=None):
+        selected = self.ui_theme_var.get()
+        theme = next((
+            value for label, value in ui_theme.THEME_LABELS
+            if self._localize(label) == selected
+        ), self.ui_theme)
+        if theme == self.ui_theme:
+            return
+        self.ui_theme = theme
+        runtime_paths.save_config({'ui_theme': theme})
+        self._apply_theme_visuals()
 
     def _change_ui_language(self, _event=None):
         language = localization.language_from_label(
@@ -464,26 +517,48 @@ class VoiceApp:
         self._apply_interface_language()
 
     def _build(self):
-        outer = ttk.Frame(self.root, padding=12)
+        outer = ttk.Frame(self.root, padding=(18, 14))
         outer.pack(fill='both', expand=True)
 
-        title = ttk.Label(
-            outer, text='活侠传云端配音测试版',
-            font=('Microsoft YaHei UI', 16, 'bold'))
-        title.pack(anchor='w')
+        header = ttk.Frame(outer, style='Header.TFrame', padding=(16, 12))
+        header.pack(fill='x', pady=(0, 12))
+        brand = ttk.Frame(header, style='Header.TFrame')
+        brand.pack(side='left')
         ttk.Label(
-            outer, text='用户只需要填写游戏目录和网关邀请码。',
-            foreground='#555').pack(anchor='w', pady=(2, 12))
+            brand, text='音', style='BrandMark.TLabel').pack(
+                side='left', padx=(0, 12))
+        brand_text = ttk.Frame(brand, style='Header.TFrame')
+        brand_text.pack(side='left')
+        ttk.Label(
+            brand_text, text='LOMVoiceCloud',
+            style='Title.TLabel').pack(anchor='w')
+        ttk.Label(
+            brand_text, text='活侠传 · 云端实时配音',
+            style='Subtitle.TLabel').pack(anchor='w')
 
-        language_row = ttk.Frame(outer)
-        language_row.pack(fill='x', pady=(0, 8))
+        header_controls = ttk.Frame(header, style='Header.TFrame')
+        header_controls.pack(side='right')
         ttk.Label(
-            language_row, text='界面语言：').pack(side='right')
+            header_controls, text='主题：',
+            style='HeaderMuted.TLabel').pack(side='left')
+        self.ui_theme_combo = ttk.Combobox(
+            header_controls, textvariable=self.ui_theme_var,
+            values=[
+                self._localize(label)
+                for label, _theme in ui_theme.THEME_LABELS
+            ],
+            state='readonly', width=7)
+        self.ui_theme_combo.pack(side='left', padx=(0, 12))
+        self.ui_theme_combo.bind(
+            '<<ComboboxSelected>>', self._change_ui_theme)
+        ttk.Label(
+            header_controls, text='语言：',
+            style='HeaderMuted.TLabel').pack(side='left')
         self.ui_language_combo = ttk.Combobox(
-            language_row, textvariable=self.ui_language_var,
+            header_controls, textvariable=self.ui_language_var,
             values=[label for label, _value in localization.LANGUAGE_LABELS],
             state='readonly', width=10)
-        self.ui_language_combo.pack(side='right', padx=(0, 6))
+        self.ui_language_combo.pack(side='left')
         self.ui_language_combo.bind(
             '<<ComboboxSelected>>', self._change_ui_language)
 
@@ -494,37 +569,43 @@ class VoiceApp:
         log_page = ttk.Frame(self.notebook, padding=8)
         about_page = ttk.Frame(self.notebook, padding=14)
 
-        form = ttk.LabelFrame(connection_page, text='接入配置', padding=10)
-        form.pack(fill='x')
+        connection_page.columnconfigure(0, weight=5)
+        connection_page.columnconfigure(1, weight=4)
+        connection_page.rowconfigure(0, weight=1)
+
+        form = ttk.LabelFrame(
+            connection_page, text='接入配置', padding=14,
+            style='Card.TLabelframe')
+        form.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
         form.columnconfigure(1, weight=1)
 
         form_row = 0
         if not self.product_mode:
-            ttk.Label(form, text='服务地址').grid(
+            ttk.Label(form, text='服务地址', style='Card.TLabel').grid(
                 row=form_row, column=0, sticky='w',
                 padx=(0, 8), pady=4)
-            gateway_row = ttk.Frame(form)
+            gateway_row = ttk.Frame(form, style='Card.TFrame')
             gateway_row.grid(
                 row=form_row, column=1, sticky='ew', pady=4)
             ttk.Label(
                 gateway_row,
                 text=privacy.gateway_display(
                     self.gateway_var.get(), self.product_mode),
-                foreground='#444').pack(anchor='w')
+                style='Card.TLabel').pack(anchor='w')
             ttk.Label(
                 gateway_row, text='开发者联调地址，仅源码模式显示',
-                foreground='#777').pack(anchor='w')
+                style='CardMuted.TLabel').pack(anchor='w')
             form_row += 1
 
-        ttk.Label(form, text='邀请码').grid(
+        ttk.Label(form, text='邀请码', style='Card.TLabel').grid(
             row=form_row, column=0, sticky='w', padx=(0, 8), pady=4)
         ttk.Entry(form, textvariable=self.invite_var, show='*').grid(
             row=form_row, column=1, sticky='ew', pady=4)
         form_row += 1
 
-        ttk.Label(form, text='游戏目录').grid(
+        ttk.Label(form, text='游戏目录', style='Card.TLabel').grid(
             row=form_row, column=0, sticky='w', padx=(0, 8), pady=4)
-        game_row = ttk.Frame(form)
+        game_row = ttk.Frame(form, style='Card.TFrame')
         game_row.grid(row=form_row, column=1, sticky='ew', pady=4)
         game_row.columnconfigure(0, weight=1)
         ttk.Entry(game_row, textvariable=self.game_var).grid(
@@ -533,111 +614,128 @@ class VoiceApp:
             row=0, column=1, padx=(6, 0))
         form_row += 1
 
-        ttk.Label(form, text='运行组件').grid(
+        ttk.Label(form, text='运行组件', style='Card.TLabel').grid(
             row=form_row, column=0, sticky='w', padx=(0, 8), pady=4)
-        runtime_row = ttk.Frame(form)
+        runtime_row = ttk.Frame(form, style='Card.TFrame')
         runtime_row.grid(row=form_row, column=1, sticky='ew', pady=4)
         runtime_row.columnconfigure(0, weight=1)
         ttk.Label(
             runtime_row, textvariable=self.runtime_var,
-            foreground='#555').grid(row=0, column=0, sticky='w')
+            style='CardMuted.TLabel').grid(row=0, column=0, sticky='w')
         self.runtime_button = ttk.Button(
             runtime_row, text='安装运行组件',
             command=self._install_runtime_component)
         self.runtime_button.grid(row=0, column=1, padx=(8, 0))
         form_row += 1
 
-        ttk.Label(form, text='播放设备').grid(
+        ttk.Label(form, text='播放设备', style='Card.TLabel').grid(
             row=form_row, column=0, sticky='w', padx=(0, 8), pady=4)
         self.raw_output_device_values = self._output_device_choices()
         self.output_device_values = self._display_output_device_values(
             self.raw_output_device_values)
-        output_row = ttk.Frame(form)
+        output_row = ttk.Frame(form, style='Card.TFrame')
         output_row.grid(row=form_row, column=1, sticky='ew', pady=4)
         output_row.columnconfigure(0, weight=1)
         self.output_device_combo = ttk.Combobox(
             output_row, textvariable=self.output_device_var,
             values=self.output_device_values, state='readonly')
-        self.output_device_combo.grid(row=0, column=0, sticky='ew')
+        self.output_device_combo.grid(
+            row=0, column=0, columnspan=2, sticky='ew')
         self.test_output_button = ttk.Button(
             output_row, text='测试播放设备',
             command=self._test_output_device)
-        self.test_output_button.grid(row=0, column=1, padx=(6, 0))
         ttk.Label(
             output_row, textvariable=self.output_device_status_var,
-            foreground='#777').grid(
-                row=1, column=0, columnspan=2, sticky='w', pady=(4, 0))
+            style='CardMuted.TLabel').grid(
+                row=1, column=0, sticky='w', pady=(4, 0))
+        self.test_output_button.grid(
+            row=2, column=0, columnspan=2, sticky='w', pady=(4, 0))
         self._select_initial_output_device()
         form_row += 1
 
-        buttons = ttk.Frame(form)
+        buttons = ttk.Frame(form, style='Card.TFrame')
         buttons.grid(
             row=form_row, column=0, columnspan=2,
             sticky='w', pady=(8, 0))
-        ttk.Button(buttons, text='测试连接', command=self._test_connection).pack(
-            side='left')
+        ttk.Button(
+            buttons, text='测试连接', command=self._test_connection,
+            style='Primary.TButton').pack(side='left')
         ttk.Button(buttons, text='保存配置', command=self._save).pack(
             side='left', padx=6)
         if not self.product_mode:
             ttk.Button(
                 buttons, text='重连服务',
                 command=self._ensure_tunnel).pack(side='left')
-        ttk.Button(buttons, text='启动游戏', command=self._start_game).pack(
-            side='left', padx=6)
+        ttk.Button(
+            buttons, text='启动游戏', command=self._start_game,
+            style='Gold.TButton').pack(side='left', padx=6)
 
-        status = ttk.LabelFrame(connection_page, text='运行状态', padding=8)
-        status.pack(fill='x', pady=10)
-        ttk.Label(status, textvariable=self.status_var).pack(anchor='w')
+        status = ttk.LabelFrame(
+            connection_page, text='运行状态', padding=12,
+            style='Card.TLabelframe')
+        status.grid(row=0, column=1, sticky='nsew', padx=(8, 0))
+        ttk.Label(
+            status, textvariable=self.status_var,
+            style='Card.TLabel').pack(anchor='w')
         ttk.Label(
             status, textvariable=self.usage_var,
-            foreground='#555').pack(anchor='w', pady=(3, 0))
+            style='CardMuted.TLabel').pack(anchor='w', pady=(3, 0))
         ttk.Label(
             status, textvariable=self.validity_var,
-            foreground='#555').pack(anchor='w')
+            style='CardMuted.TLabel').pack(anchor='w')
         ttk.Label(
             status, textvariable=self.update_var,
-            foreground='#555').pack(anchor='w')
+            style='CardMuted.TLabel').pack(anchor='w')
         ttk.Label(
             status, textvariable=self.compatibility_var,
-            foreground='#555').pack(anchor='w')
+            style='CardMuted.TLabel').pack(anchor='w')
         ttk.Label(
             status, textvariable=self.cache_status_var,
-            foreground='#555', wraplength=820, justify='left').pack(
+            style='CardMuted.TLabel', wraplength=420, justify='left').pack(
                 anchor='w', pady=(3, 0))
-        volume_row = ttk.Frame(status)
+        volume_row = ttk.Frame(status, style='Card.TFrame')
         volume_row.pack(fill='x', pady=(8, 0))
-        ttk.Label(volume_row, text='整体配音音量').pack(side='left')
+        volume_head = ttk.Frame(volume_row, style='Card.TFrame')
+        volume_head.pack(fill='x')
+        ttk.Label(
+            volume_head, text='整体配音音量',
+            style='Card.TLabel').pack(side='left')
+        ttk.Button(
+            volume_head, text='恢复100%',
+            command=self._reset_volume).pack(side='right')
+        ttk.Label(
+            volume_head, textvariable=self.volume_text_var,
+            style='CardMuted.TLabel').pack(side='right', padx=(0, 6))
         self.volume_scale = ttk.Scale(
             volume_row, from_=0, to=125, variable=self.volume_var,
             command=self._on_volume_changed)
         self.volume_scale.pack(
-            side='left', fill='x', expand=True, padx=(8, 8))
-        ttk.Label(
-            volume_row, textvariable=self.volume_text_var,
-            foreground='#555', width=25).pack(side='left')
-        ttk.Button(
-            volume_row, text='恢复100%',
-            command=self._reset_volume).pack(side='left', padx=(6, 0))
-        speed_row = ttk.Frame(status)
+            fill='x', expand=True, pady=(7, 0))
+        speed_row = ttk.Frame(status, style='Card.TFrame')
         speed_row.pack(fill='x', pady=(6, 0))
-        ttk.Label(speed_row, text='整体播放语速').pack(side='left')
+        speed_head = ttk.Frame(speed_row, style='Card.TFrame')
+        speed_head.pack(fill='x')
+        ttk.Label(
+            speed_head, text='整体播放语速',
+            style='Card.TLabel').pack(side='left')
+        ttk.Button(
+            speed_head, text='恢复1.0x',
+            command=self._reset_speed).pack(side='right')
+        ttk.Label(
+            speed_head, textvariable=self.playback_speed_text_var,
+            style='CardMuted.TLabel').pack(side='right', padx=(0, 6))
         self.playback_speed_scale = ttk.Scale(
             speed_row, from_=runtime_paths.MIN_PLAYBACK_SPEED,
             to=runtime_paths.MAX_PLAYBACK_SPEED,
             variable=self.playback_speed_var,
             command=self._on_speed_changed)
         self.playback_speed_scale.pack(
-            side='left', fill='x', expand=True, padx=(8, 8))
-        ttk.Label(
-            speed_row, textvariable=self.playback_speed_text_var,
-            foreground='#555', width=28).pack(side='left')
-        ttk.Button(
-            speed_row, text='恢复1.0x',
-            command=self._reset_speed).pack(side='left', padx=(6, 0))
-        controls = ttk.Frame(status)
+            fill='x', expand=True, pady=(7, 0))
+        controls = ttk.Frame(status, style='Card.TFrame')
         controls.pack(fill='x', pady=(8, 0))
         self.start_button = ttk.Button(
-            controls, text='启动配音', command=self._start_voice)
+            controls, text='启动配音', command=self._start_voice,
+            style='Primary.TButton')
         self.start_button.pack(side='left')
         self.stop_button = ttk.Button(
             controls, text='停止配音', command=self._stop_voice,
@@ -649,42 +747,48 @@ class VoiceApp:
         self.update_button.pack(side='left', padx=(0, 6))
 
         user_voice_frame = ttk.LabelFrame(
-            user_voice_page, text='个人音色库（可选）', padding=10)
+            user_voice_page, text='个人音色库（可选）', padding=14,
+            style='Card.TLabelframe')
         user_voice_frame.pack(fill='x')
         ttk.Checkbutton(
             user_voice_frame,
             text='优先使用同名个人 Breeze 音色（使用用户积分）',
             variable=self.use_user_voice_var).pack(anchor='w')
-        key_row = ttk.Frame(user_voice_frame)
-        key_row.pack(fill='x', pady=(5, 0))
-        ttk.Label(key_row, text='Breeze API Key').pack(side='left')
+        key_row = ttk.Frame(user_voice_frame, style='Card.TFrame')
+        key_row.pack(fill='x', pady=(8, 0))
+        ttk.Label(
+            key_row, text='Breeze API Key',
+            style='Card.TLabel').pack(side='left')
         ttk.Entry(
             key_row, textvariable=self.user_key_var, show='*').pack(
                 side='left', fill='x', expand=True, padx=(8, 8))
         self.scan_user_voice_button = ttk.Button(
             key_row, text='扫描同名音色',
-            command=self._scan_user_voices)
+            command=self._scan_user_voices, style='Primary.TButton')
         self.scan_user_voice_button.pack(side='right')
         ttk.Label(
             user_voice_frame, textvariable=self.user_voice_status_var,
-            foreground='#555').pack(anchor='w', pady=(4, 0))
+            style='CardMuted.TLabel').pack(anchor='w', pady=(6, 0))
         ttk.Label(
             user_voice_frame, textvariable=self.user_credit_var,
-            foreground='#555').pack(anchor='w', pady=(2, 0))
+            style='CardMuted.TLabel').pack(anchor='w', pady=(2, 0))
         guide_frame = ttk.LabelFrame(
-            user_voice_page, text='创建与匹配规则', padding=10)
+            user_voice_page, text='创建与匹配规则', padding=14,
+            style='Card.TLabelframe')
         guide_frame.pack(fill='x', pady=(10, 0))
         ttk.Label(
             guide_frame, text=USER_VOICE_GUIDE, justify='left',
-            wraplength=680).pack(anchor='w')
-        invite_row = ttk.Frame(guide_frame)
+            wraplength=900, style='Card.TLabel').pack(anchor='w')
+        invite_row = ttk.Frame(guide_frame, style='Card.TFrame')
         invite_row.pack(fill='x', pady=(8, 0))
-        ttk.Label(invite_row, text='Breeze 邀请链接：').pack(side='left')
-        invite_link = ttk.Label(
+        ttk.Label(
+            invite_row, text='Breeze 邀请链接：',
+            style='Card.TLabel').pack(side='left')
+        self.invite_link = ttk.Label(
             invite_row, text=BREEZE_INVITE_URL, cursor='hand2',
-            foreground='#1769aa')
-        invite_link.pack(side='left')
-        invite_link.bind(
+            style='Card.TLabel')
+        self.invite_link.pack(side='left')
+        self.invite_link.bind(
             '<Button-1>',
             lambda _event: self._open_project_link(BREEZE_INVITE_URL))
 
@@ -693,7 +797,7 @@ class VoiceApp:
         ttk.Label(
             log_tools,
             text='仅显示当前台词、预读生成和必要错误；完整诊断见 live_tts.log。',
-            foreground='#555').pack(side='left')
+            style='Muted.TLabel').pack(side='left')
         ttk.Button(
             log_tools, text='清空当前显示',
             command=self._clear_log_display).pack(side='right')
@@ -706,7 +810,7 @@ class VoiceApp:
         maintenance_row.pack(fill='x', pady=(0, 6))
         ttk.Label(
             maintenance_row, textvariable=self.maintenance_var,
-            foreground='#555', wraplength=650, justify='left').pack(
+            style='Muted.TLabel', wraplength=760, justify='left').pack(
                 side='left', fill='x', expand=True)
         ttk.Button(
             maintenance_row, text='刷新维护摘要',
@@ -717,7 +821,7 @@ class VoiceApp:
         tts_actions.pack(fill='x', pady=(0, 6))
         ttk.Label(
             tts_actions, textvariable=self.current_line_status_var,
-            foreground='#555').pack(side='left')
+            style='Muted.TLabel').pack(side='left')
         self.report_problem_button = ttk.Button(
             tts_actions, text='标记当前台词有问题',
             command=self._report_current_problem, state='disabled')
@@ -727,7 +831,9 @@ class VoiceApp:
             command=self._regenerate_current_line, state='disabled')
         self.regenerate_button.pack(side='right', padx=(0, 6))
 
-        log_frame = ttk.LabelFrame(log_page, text='实时日志', padding=6)
+        log_frame = ttk.LabelFrame(
+            log_page, text='实时日志', padding=8,
+            style='Card.TLabelframe')
         log_frame.pack(fill='both', expand=True)
         self.log = scrolledtext.ScrolledText(
             log_frame, wrap='word', state='disabled',
@@ -741,7 +847,7 @@ class VoiceApp:
         project_tools.pack(fill='x', pady=(0, 8))
         ttk.Label(
             project_tools, textvariable=self.project_info_status_var,
-            foreground='#555').pack(side='left')
+            style='Muted.TLabel').pack(side='left')
         ttk.Button(
             project_tools, text='刷新项目说明',
             command=self._refresh_project_info).pack(side='right')
@@ -1069,7 +1175,9 @@ class VoiceApp:
                     'end',
                     '\n' + self._localize(section.get('text', '')),
                     ('body', tag))
-                text.tag_configure(tag, foreground='#1769aa', underline=True)
+                text.tag_configure(
+                    tag, foreground=self._theme_palette['link'],
+                    underline=True)
                 text.tag_bind(
                     tag, '<Button-1>',
                     lambda _event, value=url: self._open_project_link(value))
@@ -1196,30 +1304,30 @@ class VoiceApp:
         desired = self.configured_output_device
         if desired and desired in values:
             self.output_device_var.set(desired)
-            self.output_device_status_var.set('播放设备：%s' % desired)
+            self.output_device_status_var.set('当前输出：%s' % desired)
         elif desired:
             self.output_device_var.set(
                 self._localize('自动（系统默认）'))
             self.output_device_status_var.set(
-                '播放设备：未找到「%s」，使用系统默认' % desired)
+                '「%s」不可用，已回退系统默认' % desired)
         elif audio_player.DEFAULT_OUTPUT_DEVICE in values:
             self.output_device_var.set(audio_player.DEFAULT_OUTPUT_DEVICE)
             self.output_device_status_var.set(
-                '播放设备：%s' % audio_player.DEFAULT_OUTPUT_DEVICE)
+                '当前输出：%s' % audio_player.DEFAULT_OUTPUT_DEVICE)
         else:
             self.output_device_var.set(
                 self._localize('自动（系统默认）'))
             self.output_device_status_var.set(
-                '播放设备：自动（系统默认，未找到 SteelSeries）')
+                '正在使用系统默认输出')
         self.output_device_combo.bind(
             '<<ComboboxSelected>>', self._on_output_device_changed)
 
     def _on_output_device_changed(self, _event=None):
         value = self.output_device_var.get()
         if self._is_auto_output_device(value):
-            self.output_device_status_var.set('播放设备：自动（系统默认）')
+            self.output_device_status_var.set('正在使用系统默认输出')
         else:
-            self.output_device_status_var.set('播放设备：%s' % value)
+            self.output_device_status_var.set('当前输出：%s' % value)
 
     def _test_output_device(self):
         if self.testing_output_device:
@@ -1260,7 +1368,7 @@ class VoiceApp:
     def _on_volume_changed(self, value):
         percent = max(0, min(125, int(round(float(value)))))
         self.volume_text_var.set(
-            '整体配音音量：%d%%（下一句生效）' % percent)
+            '%d%%（下一句生效）' % percent)
         if self._volume_save_after is not None:
             try:
                 self.root.after_cancel(self._volume_save_after)
@@ -1276,7 +1384,7 @@ class VoiceApp:
             'playback_volume_percent': percent,
         })
         self.volume_text_var.set(
-            '整体配音音量：%d%%（下一句生效）' % percent)
+            '%d%%（下一句生效）' % percent)
 
     def _reset_volume(self):
         if self._volume_save_after is not None:
@@ -1288,7 +1396,7 @@ class VoiceApp:
         percent = runtime_paths.DEFAULT_PLAYBACK_VOLUME_PERCENT
         self.volume_var.set(percent)
         self.volume_text_var.set(
-            '整体配音音量：%d%%（下一句生效）' % percent)
+            '%d%%（下一句生效）' % percent)
         self._persist_volume()
 
     def _on_speed_changed(self, value):
@@ -1296,7 +1404,7 @@ class VoiceApp:
             runtime_paths.MIN_PLAYBACK_SPEED,
             min(runtime_paths.MAX_PLAYBACK_SPEED,
                 round(float(value), 2)))
-        self.playback_speed_text_var.set(format_playback_speed(speed))
+        self.playback_speed_text_var.set('%.2fx' % speed)
         if self._speed_save_after is not None:
             try:
                 self.root.after_cancel(self._speed_save_after)
@@ -1314,7 +1422,7 @@ class VoiceApp:
         runtime_paths.save_config({
             'playback_speed': speed,
         })
-        self.playback_speed_text_var.set(format_playback_speed(speed))
+        self.playback_speed_text_var.set('%.2fx' % speed)
 
     def _reset_speed(self):
         if self._speed_save_after is not None:
@@ -1325,7 +1433,7 @@ class VoiceApp:
             self._speed_save_after = None
         speed = runtime_paths.DEFAULT_PLAYBACK_SPEED
         self.playback_speed_var.set(speed)
-        self.playback_speed_text_var.set(format_playback_speed(speed))
+        self.playback_speed_text_var.set('%.2fx' % speed)
         self._persist_speed()
 
     def _export_diagnostics(self):
@@ -1548,7 +1656,7 @@ class VoiceApp:
     def _refresh_runtime_status(self):
         game = self.game_var.get().strip()
         if not self._game_valid():
-            self.runtime_var.set('运行组件：请选择包含 Mortal.exe 的游戏目录')
+            self.runtime_var.set('请选择游戏目录')
             self.compatibility_var.set('兼容矩阵：等待选择游戏目录')
             self._set_widget_text(
                 self.runtime_button, '安装运行组件')
@@ -1557,7 +1665,7 @@ class VoiceApp:
         try:
             state = bepinex_install.inspect_runtime(ROOT, game)
         except Exception as exc:
-            self.runtime_var.set('运行组件：检查失败')
+            self.runtime_var.set('检查失败')
             self.compatibility_var.set('兼容矩阵：检查失败')
             self._set_widget_text(
                 self.runtime_button, '修复运行组件')
@@ -1572,41 +1680,41 @@ class VoiceApp:
         if runtime_kind == 'bepinex6':
             if state['complete'] and state.get('plugin_supported'):
                 text = (
-                    '运行组件：已检测到 BepInEx 6（原生加载）')
+                    '已检测到 BepInEx 6（原生加载）')
             elif state['complete']:
-                text = '运行组件：BepInEx 6 需配合 LOMAssistant 使用'
+                text = 'BepInEx 6 需配合 LOMAssistant 使用'
             elif state.get('missing'):
                 text = (
-                    '运行组件：BepInEx 6 不完整（缺少 %d 个核心文件）'
+                    'BepInEx 6 不完整（缺少 %d 个核心文件）'
                     % len(state['missing']))
             else:
-                text = '运行组件：BepInEx 6 不可用'
+                text = 'BepInEx 6 不可用'
             self.runtime_var.set(text)
             self._set_widget_text(self.runtime_button, '保留现有组件')
             self.runtime_button.configure(state='disabled')
             return
         if not state['package_available']:
-            self.runtime_var.set('运行组件：产品未内置 BepInEx')
+            self.runtime_var.set('产品未内置 BepInEx')
             self._set_widget_text(self.runtime_button, '安装运行组件')
             self.runtime_button.configure(state='disabled')
             return
         if state['complete']:
             if state['bundle_match']:
                 self.runtime_var.set(
-                    '运行组件：已安装（BepInEx %s）'
+                    '已安装（BepInEx %s）'
                     % bepinex_install.BEPINEX_VERSION)
             else:
                 self.runtime_var.set(
-                    '运行组件：已检测到 BepInEx 5，如异常可点击修复')
+                    '已检测到 BepInEx 5，如异常可点击修复')
             self._set_widget_text(self.runtime_button, '修复运行组件')
             self.runtime_button.configure(state='normal')
         else:
             missing = len(state['missing'])
             if (runtime_kind == 'unknown'
                     or missing >= len(bepinex_install.REQUIRED_FILES)):
-                text = '运行组件：未安装'
+                text = '未安装'
             else:
-                text = '运行组件：不完整（缺少 %d 个核心文件）' % missing
+                text = '不完整（缺少 %d 个核心文件）' % missing
             self.runtime_var.set(text)
             self._set_widget_text(self.runtime_button, '安装运行组件')
             self.runtime_button.configure(state='normal')
