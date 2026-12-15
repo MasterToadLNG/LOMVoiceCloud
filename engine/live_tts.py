@@ -387,7 +387,8 @@ def localize_prefetch_plan(remote_plan, script_variant):
 
 def playback_effect_for_plan(plan, role_profiles, line_profiles, oid,
                              inner_thought=False, art_id='',
-                             portrait_profiles=None, large_text=False):
+                             portrait_profiles=None, large_text=False,
+                             scene_profiles=None, script='', line_index=-1):
     """Prefer the server-resolved effect profile; fall back for local plans."""
     remote = getattr(plan, 'playback_effect', None)
     if remote is not None:
@@ -397,7 +398,10 @@ def playback_effect_for_plan(plan, role_profiles, line_profiles, oid,
         inner_thought=inner_thought,
         art_id=art_id,
         portrait_profiles=portrait_profiles,
-        large_text=large_text)
+        large_text=large_text,
+        scene_profiles=scene_profiles,
+        script=script,
+        line_index=line_index)
 
 
 def should_skip_stale_event(lag, has_usable_audio, grace_active=False):
@@ -817,6 +821,7 @@ def main():
     effect_profiles = audio_effects.load_profiles()
     line_effect_profiles = audio_effects.load_line_profiles()
     portrait_effect_profiles = audio_effects.load_portrait_profiles()
+    scene_effect_profiles = audio_effects.load_scene_profiles()
     bank = AudioBank()
     combat_talk_texts = combat_filter.load_combat_talk_texts(BATTLE_PLAN)
 
@@ -2640,7 +2645,7 @@ def main():
             playback_interrupt.clear()
             speaker, text, t_emit, face, scene_name, art_obj, prev_spk, prev_text, \
                 scene_spk, scene_oid, scene_text, scene_confidence, inner_thought, \
-                prefetch_hint, event_seq = item
+                prefetch_hint, event_seq, located_script, located_index = item
             cleaned = clean_text(text)
             speech_source = clean_speech_text(text) or cleaned
             state['script_variant'] = text_normalizer.script_variant(
@@ -2734,6 +2739,10 @@ def main():
                              or (state.get('observed') or {}).get(info_oid.get('speaker') or '')
                              or scene_spk or speaker or fallback_name)
             prompt_speaker = '' if fallback_name else speaker
+            resolved_script = located_script or state.get('script') or ''
+            resolved_index = (
+                located_index if located_index >= 0
+                else int(state.get('idx') or -1))
             plan = build_plan_safe(
                 '实时',
                 lookup_text, prompt_speaker, info_oid, oid,
@@ -2743,7 +2752,9 @@ def main():
                 speech_text_source=speech_source,
                 inner_thought=inner_thought,
                 large_text=large_text,
-                small_text=small_text)
+                small_text=small_text,
+                resolved_script=resolved_script,
+                resolved_index=resolved_index)
             if plan is None:
                 stats['skip'] += 1
                 continue
@@ -2800,7 +2811,10 @@ def main():
                     inner_thought=inner_thought,
                     art_id=art_obj or '',
                     portrait_profiles=portrait_effect_profiles,
-                    large_text=large_text)
+                    large_text=large_text,
+                    scene_profiles=scene_effect_profiles,
+                    script=resolved_script,
+                    line_index=resolved_index)
                 publish_current_line(
                     plan, cleaned, speaker, cache_spk, oid, art_obj,
                     face, inner_thought, effect,
@@ -3122,7 +3136,10 @@ def main():
                 inner_thought=inner_thought,
                 art_id=art_obj or '',
                 portrait_profiles=portrait_effect_profiles,
-                large_text=large_text)
+                large_text=large_text,
+                scene_profiles=scene_effect_profiles,
+                script=resolved_script,
+                line_index=resolved_index)
             cloud_status = (
                 reused_claim_status if reused_claim
                 else gateway_cache_status)
@@ -3809,6 +3826,8 @@ def main():
                         scene_oid = None
                         scene_text = ''
                         inner_thought = False
+                        located_script = ''
+                        located_index = -1
                         scene_override_oid = ''
                         prefetch_hint = 'not_planned'
 
@@ -3843,6 +3862,8 @@ def main():
                                     print('  [场景匹配] 暂时无法唯一定位（第 %d 次）：%s'
                                           % (miss, cleaned2[:16]), flush=True)
                             else:
+                                located_script = location.script
+                                located_index = location.index
                                 scene_confidence = location.confidence
                                 inner_thought = (
                                     (location.script, location.index)
@@ -4010,7 +4031,8 @@ def main():
                                scene_type, art_obj,
                                prev_spk, prev_text, scene_spk, scene_oid,
                                scene_text, scene_confidence, inner_thought,
-                               prefetch_hint, arrival_seq['n']))
+                               prefetch_hint, arrival_seq['n'],
+                               located_script, located_index))
                         state['last_event_speaker'] = spk
                         state['last_event_text'] = event_clean
 

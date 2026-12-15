@@ -161,6 +161,22 @@ def user_visible_log(text):
     return None
 
 
+def connection_status_text(provider, slot_count):
+    """User-facing connection state without internal manifest diagnostics."""
+    return '已连接 | 邀请码有效 | provider=%s | 云端槽位=%d' % (
+        str(provider or ''), int(slot_count or 0))
+
+
+def log_connection_manifest(provider, slot_count, manifest, sync_error=''):
+    """Keep the manifest fingerprint in technical logs only."""
+    app_log.event(
+        'ui', 'gateway_manifest',
+        provider=str(provider or ''),
+        slots=int(slot_count or 0),
+        manifest=str(manifest or '?'),
+        sync_error=str(sync_error or ''))
+
+
 def build_voice_command(python_executable, live_tts_path, output_device):
     command = [
         str(python_executable), '-u', str(live_tts_path),
@@ -568,6 +584,7 @@ class VoiceApp:
         user_voice_page = ttk.Frame(self.notebook, padding=8)
         log_page = ttk.Frame(self.notebook, padding=8)
         about_page = ttk.Frame(self.notebook, padding=14)
+        self.log_page = log_page
 
         connection_page.columnconfigure(0, weight=5)
         connection_page.columnconfigure(1, weight=4)
@@ -1914,15 +1931,12 @@ class VoiceApp:
             if usage.get('invite_credits_exhausted'):
                 self._ui_status('已连接 | 邀请码积分已用完')
             else:
-                self._ui_status(
-                    '已连接 | 邀请码有效 | provider=%s | 云端槽位=%d | manifest=%s'
-                    % (data.get('provider'), slots,
-                       payload.get('version', '?')))
-            self.log_queue.put(
-                '[UI] 邀请码验证成功：token有效期=%s秒，provider=%s，槽位=%d，sync_error=%s'
-                % (token_payload.get('expires_in', '?'),
-                   data.get('provider'), slots,
-                   payload.get('sync_error', '')))
+                self._ui_status(connection_status_text(
+                    data.get('provider'), slots))
+            log_connection_manifest(
+                data.get('provider'), slots,
+                payload.get('version', '?'),
+                payload.get('sync_error', ''))
             self._check_product_update(
                 base, token_payload.get('access_token') or '')
             self._check_project_info(
@@ -2141,6 +2155,12 @@ class VoiceApp:
     def _ui_status(self, text):
         self.root.after(0, lambda: self.status_var.set(text))
 
+    def _show_live_log(self):
+        notebook = getattr(self, 'notebook', None)
+        page = getattr(self, 'log_page', None)
+        if notebook is not None and page is not None:
+            notebook.select(page)
+
     def _start_voice(self):
         if self.process is not None and self.process.poll() is None:
             messagebox.showinfo('提示', '配音已经在运行。')
@@ -2172,6 +2192,7 @@ class VoiceApp:
                     '已启用个人音色，但还没有有效的同名音色扫描结果。'
                     '请先填写 Breeze API Key 并点击“扫描同名音色”。')
                 return
+        self._show_live_log()
         self.validating = True
         self.start_button.configure(state='disabled')
         self.status_var.set('正在验证邀请码...')

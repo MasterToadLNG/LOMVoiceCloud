@@ -15,6 +15,7 @@ ROOT = str(runtime_paths.static_root())
 CONFIG = str(runtime_paths.voice_dir() / 'voice_effects.json')
 LINE_CONFIG = str(runtime_paths.voice_dir() / 'line_effects.json')
 PORTRAIT_CONFIG = str(runtime_paths.voice_dir() / 'portrait_effects.json')
+SCENE_CONFIG = str(runtime_paths.voice_dir() / 'scene_effects.json')
 TARGET_RMS_DBFS = -16.0
 PEAK_CEILING = 0.97
 MAX_GAIN = 16.0
@@ -82,6 +83,23 @@ def load_portrait_profiles(path=None):
     return _expand_portrait_profiles(data)
 
 
+def load_scene_profiles(path=None):
+    """加载按剧本台词位置启用的播放后期音效区域。"""
+    if path is None:
+        data = runtime_data.get('scene_effects')
+        if isinstance(data, dict):
+            return data
+    path = path or SCENE_CONFIG
+    if not os.path.exists(path):
+        return {}
+    try:
+        with io.open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _expand_portrait_profiles(data):
     # 新格式允许一个音效档案被多个立绘复用：
     # profiles: {档案名: 配置}, portraits: {立绘ID: 档案名}
@@ -127,6 +145,36 @@ def profile_name(profile):
     if not profile:
         return ''
     return str(profile.get('name') or '自定义音效')
+
+
+def scene_profile_name(scene_profiles, script, line_index):
+    """Return the configured profile for a resolved script dialogue index."""
+    if (not isinstance(scene_profiles, dict) or not script
+            or line_index is None):
+        return ''
+    regions = scene_profiles.get('regions')
+    if not isinstance(regions, dict):
+        return ''
+    rows = regions.get(str(script))
+    if not isinstance(rows, list):
+        return ''
+    try:
+        index = int(line_index)
+    except (TypeError, ValueError):
+        return ''
+    if index < 0:
+        return ''
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            start = int(row.get('start'))
+            end = int(row.get('end'))
+        except (TypeError, ValueError):
+            continue
+        if start <= index <= end:
+            return str(row.get('profile') or '')
+    return ''
 
 
 def has_large_text_tag(text, min_size=48):
@@ -189,10 +237,22 @@ def _non_echo_profile(profile):
 
 def resolve_playback_profile(role_profiles, line_profiles, oid,
                              inner_thought=False, art_id='',
-                             portrait_profiles=None, large_text=False):
-    """组合角色、立绘和单句音效；大字号覆盖其他 echo 层。"""
+                             portrait_profiles=None, large_text=False,
+                             scene_profiles=None, script='', line_index=-1):
+    """组合角色、立绘、场景和单句音效，并保持 echo 层优先级。"""
     role_profile = profile_for(role_profiles, oid)
     portrait_profile = profile_for(portrait_profiles or {}, art_id)
+    inner_profile = None
+    if inner_thought and isinstance(line_profiles, dict):
+        value = line_profiles.get('inner_monologue')
+        if isinstance(value, dict):
+            inner_profile = value
+    scene_name = scene_profile_name(scene_profiles, script, line_index)
+    scene_profile = (
+        (line_profiles or {}).get(scene_name)
+        if scene_name and isinstance(line_profiles, dict) else None)
+    if not isinstance(scene_profile, dict):
+        scene_profile = None
     large_profile = None
     if large_text and isinstance(line_profiles, dict):
         value = line_profiles.get('large_text')
@@ -208,16 +268,15 @@ def resolve_playback_profile(role_profiles, line_profiles, oid,
         portrait_extra = _non_echo_profile(portrait_profile)
         if portrait_extra:
             extras.append(portrait_extra)
-        if inner_thought:
-            inner_profile = (line_profiles or {}).get('inner_monologue')
-            inner_extra = _non_echo_profile(inner_profile)
-            if inner_extra:
-                extras.append(inner_extra)
+        inner_extra = _non_echo_profile(inner_profile)
+        if inner_extra:
+            extras.append(inner_extra)
+        scene_extra = _non_echo_profile(scene_profile)
+        if scene_extra:
+            extras.append(scene_extra)
         return _merge_profiles(large_profile, *extras)
-    if not inner_thought:
-        return _merge_profiles(role_profile, portrait_profile)
-    line_profile = (line_profiles or {}).get('inner_monologue')
-    if not isinstance(line_profile, dict):
+    echo_owner = inner_profile or scene_profile
+    if echo_owner is None:
         return _merge_profiles(role_profile, portrait_profile)
     extras = []
     role_extra = _non_echo_profile(role_profile)
@@ -226,7 +285,11 @@ def resolve_playback_profile(role_profiles, line_profiles, oid,
     portrait_extra = _non_echo_profile(portrait_profile)
     if portrait_extra:
         extras.append(portrait_extra)
-    return _merge_profiles(line_profile, *extras) if extras else line_profile
+    if echo_owner is not scene_profile:
+        scene_extra = _non_echo_profile(scene_profile)
+        if scene_extra:
+            extras.append(scene_extra)
+    return _merge_profiles(echo_owner, *extras) if extras else echo_owner
 
 
 def _frame_rms(out, sr, frame_ms=20, hop_ms=10):
