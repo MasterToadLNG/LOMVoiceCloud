@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Lightweight Tkinter test UI for the cloud voice gateway."""
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import queue
@@ -26,6 +27,8 @@ if str(ENGINE) not in sys.path:
 import runtime_paths
 import privacy
 import app_log
+import line_feedback
+import playback_control
 from gateway_client import InviteCodeError, verify_connection
 import user_voice
 import user_credit_meter
@@ -99,6 +102,8 @@ def version_tuple(value):
 USER_LOG_MARKERS = (
     '▶ 当前台词：',
     '[预读生成]',
+    '[重新生成]',
+    '[问题标记]',
 )
 USER_LOG_ERROR_MARKERS = (
     '[未匹配]',
@@ -142,6 +147,38 @@ def build_voice_command(python_executable, live_tts_path, output_device):
         '--prefetch-branch-budget', '30',
     ]
     return command
+
+
+def build_control_command(action, command_id, snapshot_id=0,
+                          reason='', note=''):
+    """Build a compact JSON command for the live_tts control channel."""
+    payload = {
+        'id': str(command_id or ''),
+        'action': str(action or ''),
+        'snapshot_id': int(snapshot_id or 0),
+    }
+    if action == 'report_problem':
+        payload['reason'] = str(reason or '')
+        payload['note'] = str(note or '')
+    return json.dumps(
+        payload, ensure_ascii=True, separators=(',', ':'))
+
+
+def current_line_action_text(event, running=True, regenerating=False,
+                             reporting=False):
+    """Describe the available actions for the current realtime line."""
+    if not running:
+        return '当前台词：等待配音进程'
+    if regenerating:
+        return '当前台词：正在重新生成个人音色...'
+    if reporting:
+        return '当前台词：正在提交问题标记...'
+    event = event or {}
+    if not event.get('id'):
+        return '当前台词：等待台词播放'
+    if event.get('can_regenerate_personal'):
+        return '当前台词：个人音色，可本地重新生成'
+    return '当前台词：官方声线，仅维护者可重新生成'
 
 
 class VoiceApp:
@@ -221,6 +258,13 @@ class VoiceApp:
         self.validating = False
         self.exporting_diagnostics = False
         self.log_queue = queue.Queue()
+        self.current_line_snapshot = None
+        self.current_line_status_var = tk.StringVar(
+            value='当前台词：等待配音进程')
+        self.control_command_seq = 0
+        self.control_write_lock = threading.Lock()
+        self.regenerating_current = False
+        self.reporting_problem = False
 
         self._build()
         self._refresh_runtime_status()
@@ -431,6 +475,20 @@ class VoiceApp:
             log_tools, text='清空当前显示',
             command=self._clear_log_display).pack(side='right')
 
+        tts_actions = ttk.Frame(log_page)
+        tts_actions.pack(fill='x', pady=(0, 6))
+        ttk.Label(
+            tts_actions, textvariable=self.current_line_status_var,
+            foreground='#555').pack(side='left')
+        self.report_problem_button = ttk.Button(
+            tts_actions, text='标记当前台词有问题',
+            command=self._report_current_problem, state='disabled')
+        self.report_problem_button.pack(side='right')
+        self.regenerate_button = ttk.Button(
+            tts_actions, text='重新生成当前台词',
+            command=self._regenerate_current_line, state='disabled')
+        self.regenerate_button.pack(side='right', padx=(0, 6))
+
         log_frame = ttk.LabelFrame(log_page, text='实时日志', padding=6)
         log_frame.pack(fill='both', expand=True)
         self.log = scrolledtext.ScrolledText(
@@ -498,6 +556,195 @@ class VoiceApp:
         self.log.configure(state='normal')
         self.log.delete('1.0', 'end')
         self.log.configure(state='disabled')
+
+    def _process_running(self):
+        return (
+            self.process is not None
+            and self.process.poll() is None)
+
+    def _next_control_id(self):
+        self.control_command_seq += 1
+        return 'ui-%d' % self.control_command_seq
+
+    def _update_current_line_actions(self):
+        running = self._process_running()
+        snapshot = self.current_line_snapshot or {}
+        has_line = bool(snapshot.get('id'))
+        can_report = (
+            running and has_line and not self.reporting_problem)
+        can_regenerate = (
+            running and has_line
+            and bool(snapshot.get('can_regenerate_personal'))
+            and not self.regenerating_current)
+        self.report_problem_button.configure(
+            state='normal' if can_report else 'disabled')
+        self.regenerate_button.configure(
+            state='normal' if can_regenerate else 'disabled')
+        self.current_line_status_var.set(current_line_action_text(
+            snapshot, running=running,
+            regenerating=self.regenerating_current,
+            reporting=self.reporting_problem))
+
+    def _reset_current_line_actions(self, message='当前台词：等待配音进程'):
+        self.current_line_snapshot = None
+        self.regenerating_current = False
+        self.reporting_problem = False
+        try:
+            self.report_problem_button.configure(state='disabled')
+            self.regenerate_button.configure(state='disabled')
+        except Exception:
+            pass
+        try:
+            self.current_line_status_var.set(message)
+        except Exception:
+            pass
+
+    def _send_control_command(self, command_line):
+        process = self.process
+        if (process is None or process.poll() is not None
+                or process.stdin is None):
+            self.current_line_status_var.set('当前台词：配音进程未运行')
+            return False
+        try:
+            with self.control_write_lock:
+                process.stdin.write(command_line + '\n')
+                process.stdin.flush()
+            return True
+        except Exception as exc:
+            self.current_line_status_var.set('当前台词：控制命令发送失败')
+            self.log_queue.put(
+                '[UI] 控制命令发送失败：%s' % str(exc)[:100])
+            return False
+
+    def _regenerate_current_line(self):
+        snapshot = self.current_line_snapshot or {}
+        if (not self._process_running() or not snapshot.get('id')
+                or not snapshot.get('can_regenerate_personal')
+                or self.regenerating_current):
+            return
+        credits = float(snapshot.get('estimated_credits') or 0.0)
+        confirm = messagebox.askyesno(
+            '重新生成当前台词',
+            '将使用你的个人 Breeze 积分重新生成当前台词，'
+            '仅更新本机个人音色缓存并立即播放。\n\n'
+            '预计消耗约 %.2f credits。\n\n是否继续？' % credits)
+        if not confirm:
+            return
+        payload = build_control_command(
+            'regenerate_current', self._next_control_id(),
+            snapshot_id=snapshot.get('id') or 0)
+        if self._send_control_command(payload):
+            self.regenerating_current = True
+            self._update_current_line_actions()
+
+    def _ask_problem_report(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title('标记当前台词有问题')
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill='both', expand=True)
+        labels = [label for _reason_id, label in line_feedback.REASON_OPTIONS]
+        reason_var = tk.StringVar(
+            value=line_feedback.REASON_LABELS[line_feedback.DEFAULT_REASON])
+        note_var = tk.StringVar(value='')
+        ttk.Label(frame, text='问题类型').grid(
+            row=0, column=0, sticky='w', pady=(0, 4))
+        combo = ttk.Combobox(
+            frame, textvariable=reason_var, values=labels,
+            state='readonly', width=30)
+        combo.grid(row=0, column=1, sticky='ew', pady=(0, 8))
+        ttk.Label(frame, text='补充说明（可选）').grid(
+            row=1, column=0, sticky='w', pady=(0, 4))
+        entry = ttk.Entry(frame, textvariable=note_var, width=34)
+        entry.grid(row=1, column=1, sticky='ew', pady=(0, 10))
+        result = {}
+
+        def submit():
+            reason = line_feedback.normalize_reason(reason_var.get())
+            if not reason:
+                return
+            result['reason'] = reason
+            result['note'] = line_feedback.normalize_note(
+                note_var.get(), max_len=200)
+            dialog.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=2, column=0, columnspan=2, sticky='e')
+        ttk.Button(buttons, text='取消', command=dialog.destroy).pack(
+            side='right')
+        ttk.Button(buttons, text='提交标记', command=submit).pack(
+            side='right', padx=(0, 6))
+        dialog.bind('<Return>', lambda _event: submit())
+        dialog.grab_set()
+        entry.focus_set()
+        self.root.wait_window(dialog)
+        return result or None
+
+    def _report_current_problem(self):
+        snapshot = self.current_line_snapshot or {}
+        if (not self._process_running() or not snapshot.get('id')
+                or self.reporting_problem):
+            return
+        selected = self._ask_problem_report()
+        if not selected:
+            return
+        payload = build_control_command(
+            'report_problem', self._next_control_id(),
+            snapshot_id=snapshot.get('id') or 0,
+            reason=selected.get('reason') or '',
+            note=selected.get('note') or '')
+        if self._send_control_command(payload):
+            self.reporting_problem = True
+            self._update_current_line_actions()
+
+    def _handle_control_event(self, event):
+        event_type = str((event or {}).get('type') or '')
+        if event_type == 'current_line':
+            self.current_line_snapshot = dict(event)
+            self._update_current_line_actions()
+            return
+        if event_type == 'regenerate_started':
+            self.regenerating_current = True
+            self._update_current_line_actions()
+            return
+        if event_type == 'regenerate_done':
+            self.regenerating_current = False
+            snapshot = self.current_line_snapshot or {}
+            if (snapshot.get('id')
+                    and int(snapshot.get('id') or 0)
+                    == int(event.get('snapshot_id') or 0)):
+                snapshot['take_revision'] = int(
+                    event.get('take_revision')
+                    or snapshot.get('take_revision') or 0)
+                self.current_line_snapshot = snapshot
+            self._update_current_line_actions()
+            if event.get('stale'):
+                self.current_line_status_var.set(
+                    '个人音色已更新；当前台词已变化，未打断播放')
+            else:
+                self.current_line_status_var.set(
+                    '当前台词：个人音色已重新生成并播放')
+            return
+        if event_type == 'regenerate_error':
+            self.regenerating_current = False
+            self._update_current_line_actions()
+            message = str(event.get('message') or '重新生成失败')
+            self.current_line_status_var.set('重新生成失败：%s' % message[:60])
+            self.log_queue.put('[UI] 重新生成失败：%s' % message)
+            return
+        if event_type == 'feedback_done':
+            self.reporting_problem = False
+            self._update_current_line_actions()
+            self.current_line_status_var.set(
+                '问题已标记，等待后台汇总排查')
+            return
+        if event_type == 'feedback_error':
+            self.reporting_problem = False
+            self._update_current_line_actions()
+            message = str(event.get('message') or '提交失败')
+            self.current_line_status_var.set('问题标记失败：%s' % message[:60])
+            self.log_queue.put('[UI] 问题标记失败：%s' % message)
 
     def _render_project_info(self, payload, source='云端动态'):
         payload = project_info_content.normalize_project_info(payload)
@@ -1476,10 +1723,12 @@ class VoiceApp:
         env['PYTHONIOENCODING'] = 'utf-8'
         env['NO_COLOR'] = '1'
         env['HUOXIA_UI_MODE'] = '1'
+        env['HUOXIA_UI_CONTROL'] = '1'
         try:
             self.process = subprocess.Popen(
                 cmd, cwd=str(ROOT), env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True, encoding='utf-8', errors='replace',
                 bufsize=1,
                 creationflags=(
@@ -1493,8 +1742,12 @@ class VoiceApp:
         self.stop_button.configure(state='normal')
         self.status_var.set('配音进程中...')
         app_log.event('ui', 'voice_process_start', pid=self.process.pid)
+        self._reset_current_line_actions('当前台词：等待配音进程读取台词')
         threading.Thread(
             target=self._read_process, args=(self.process,),
+            daemon=True).start()
+        threading.Thread(
+            target=self._read_control, args=(self.process,),
             daemon=True).start()
 
     def _read_process(self, process):
@@ -1512,15 +1765,36 @@ class VoiceApp:
         finally:
             self.log_queue.put(('__EXIT__', process.poll()))
 
+    def _read_control(self, process):
+        try:
+            for line in process.stderr:
+                event = playback_control.parse_event(line)
+                if event:
+                    self.log_queue.put(('__CONTROL__', event))
+                else:
+                    app_log.write_line(
+                        'live_tts_control',
+                        privacy.redact_gateway_text(
+                            line.rstrip(),
+                            self.gateway_url,
+                            product_mode=self.product_mode))
+        except Exception:
+            pass
+
     def _poll_log(self):
         try:
             while True:
                 item = self.log_queue.get_nowait()
+                if (isinstance(item, tuple)
+                        and item[0] == '__CONTROL__'):
+                    self._handle_control_event(item[1])
+                    continue
                 if isinstance(item, tuple) and item[0] == '__EXIT__':
                     self._append_log('[UI] 配音进程已退出，代码=%s' % item[1])
                     self.process = None
                     self.start_button.configure(state='normal')
                     self.stop_button.configure(state='disabled')
+                    self._reset_current_line_actions()
                     self.status_var.set('配音已停止')
                     if self.restart_voice_after_exit:
                         self.restart_voice_after_exit = False
@@ -1538,6 +1812,7 @@ class VoiceApp:
     def _stop_voice(self, wait=False):
         if self.process is not None and self.process.poll() is None:
             app_log.event('ui', 'voice_process_stop', pid=self.process.pid)
+            self._reset_current_line_actions('当前台词：正在停止配音进程')
             try:
                 self.process.terminate()
             except Exception:

@@ -323,6 +323,11 @@ class GatewayEngine:
         return self._post_plan_payload(
             '/test/prefetch_plan', payload, '获取云端预读计划')
 
+    def report_problem(self, payload):
+        """Submit a structured line problem marker without generating audio."""
+        return self._post_plan_payload(
+            '/test/feedback/problem', payload, '提交问题标记')
+
     def _tts(self, text, instruction=None, voice_id=None, voice_settings=None,
              identity='', style='', prompt_policy_version='p2'):
         if not voice_id:
