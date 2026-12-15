@@ -4,16 +4,17 @@ using System.IO;
 using System.Reflection;
 using System.Text;
 using System.Threading;
+using System.Runtime.CompilerServices;
 using BepInEx;
 using HarmonyLib;
 using UnityEngine;
 
 namespace LomVoice
 {
-    [BepInPlugin("com.lom.voicespy", "LOM Voice Spy", "0.1.2")]
+    [BepInPlugin("com.lom.voicespy", "LOM Voice Spy", "0.1.5")]
     public class VoiceSpy : BaseUnityPlugin
     {
-        const string PluginVersion = "0.1.2";
+        const string PluginVersion = "0.1.5";
         static readonly object _lock = new object();
         static readonly Queue<string> _queue = new Queue<string>();
         static readonly AutoResetEvent _signal = new AutoResetEvent(false);
@@ -30,12 +31,53 @@ namespace LomVoice
         static readonly object _runtimeLock = new object();
         static int _lomAssistantSeen = 0;
         static int _speechAdapterHits = 0;
+        static string _branchPath;
+        static StreamWriter _branchSw;
+        static readonly object _branchLogLock = new object();
+        static readonly object _choiceMapLock = new object();
+        static readonly Dictionary<string, string> _storyTextKeys =
+            new Dictionary<string, string>();
+        static readonly Dictionary<object, OptionIdentity> _optionByClosure =
+            new Dictionary<object, OptionIdentity>(
+                new ReferenceComparer());
+        static readonly List<string> _diceKeys = new List<string>();
+        static string _diceHeader = "";
+        static long _diceKeysAt = 0;
+        static int _branchEventCount = 0;
+        static int _branchAttemptCount = 0;
+        static int _branchLogErrors = 0;
+        static int _branchCaptureErrors = 0;
+        static int _choiceHookCalls = 0;
+        static string _branchLastEvent = "";
+        static string _branchLastError = "";
+        static string _choiceHookLast = "";
+        static long _branchLastAttemptAt = 0;
+        static long _choiceHookLastAt = 0;
         static string _lastText = null;
         static DateTime _lastAt = DateTime.MinValue;
         static FieldInfo _nameTextField;
         static PropertyInfo _speakingProp;
         static PropertyInfo _charNameProp;
         static bool _debugEnabled;
+
+        sealed class OptionIdentity
+        {
+            public string Key;
+            public string Text;
+        }
+
+        sealed class ReferenceComparer : IEqualityComparer<object>
+        {
+            public new bool Equals(object left, object right)
+            {
+                return object.ReferenceEquals(left, right);
+            }
+
+            public int GetHashCode(object value)
+            {
+                return RuntimeHelpers.GetHashCode(value);
+            }
+        }
 
         static string ResolveDataDir()
         {
@@ -85,6 +127,19 @@ namespace LomVoice
                 _planPath = Path.Combine(dir, "battle_plan.jsonl");
                 _planSw = new StreamWriter(new FileStream(_planPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
                 _planSw.AutoFlush = true;
+                try
+                {
+                    _branchPath = Path.Combine(dir, "branch_events.jsonl");
+                    _branchSw = new StreamWriter(
+                        new FileStream(_branchPath, FileMode.Append,
+                            FileAccess.Write, FileShare.ReadWrite),
+                        new UTF8Encoding(false));
+                    _branchSw.AutoFlush = true;
+                }
+                catch
+                {
+                    _branchSw = null;
+                }
                 _dataDir = dir;
                 _startedAt = DateTime.UtcNow.ToString("o");
                 if (_debugEnabled)
@@ -121,6 +176,15 @@ namespace LomVoice
                 if (_writer != null) _writer.Join(500);
                 if (_sw != null) _sw.Flush();
                 if (_planSw != null) _planSw.Flush();
+                lock (_branchLogLock)
+                {
+                    if (_branchSw != null)
+                    {
+                        _branchSw.Flush();
+                        _branchSw.Dispose();
+                        _branchSw = null;
+                    }
+                }
             }
             catch { }
         }
@@ -315,6 +379,31 @@ namespace LomVoice
                 .Append(DetectLomAssistant() ? "true" : "false");
             sb.Append(",\"text_adapters\":[\"lomassistant_trigger_hint_v1\"]");
             sb.Append(",\"speech_adapter_hits\":").Append(_speechAdapterHits);
+            sb.Append(",\"choice_recording\":\"");
+            sb.Append(!string.IsNullOrEmpty(_branchPath)
+                ? "record_only" : "unavailable");
+            sb.Append("\"");
+            sb.Append(",\"branch_events_file\":\"branch_events.jsonl\"");
+            sb.Append(",\"branch_events_captured\":")
+                .Append(_branchEventCount);
+            sb.Append(",\"branch_events_attempted\":")
+                .Append(_branchAttemptCount);
+            sb.Append(",\"branch_log_errors\":")
+                .Append(_branchLogErrors);
+            sb.Append(",\"branch_capture_errors\":")
+                .Append(_branchCaptureErrors);
+            sb.Append(",\"branch_last_event\":\"")
+                .Append(Escape(_branchLastEvent)).Append("\"");
+            sb.Append(",\"branch_last_attempt_at\":")
+                .Append(_branchLastAttemptAt);
+            sb.Append(",\"branch_last_error\":\"")
+                .Append(Escape(_branchLastError)).Append("\"");
+            sb.Append(",\"choice_hook_calls\":")
+                .Append(_choiceHookCalls);
+            sb.Append(",\"choice_hook_last\":\"")
+                .Append(Escape(_choiceHookLast)).Append("\"");
+            sb.Append(",\"choice_hook_last_at\":")
+                .Append(_choiceHookLastAt);
             sb.Append('}');
             string runtimePath = Path.Combine(dir, "plugin_runtime.json");
             lock (_runtimeLock)
@@ -322,6 +411,515 @@ namespace LomVoice
                 File.WriteAllText(
                     runtimePath, sb.ToString(), new UTF8Encoding(false));
             }
+        }
+
+        static string JsonStringList(List<string> values)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append('[');
+            for (int i = 0; i < values.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(Escape(values[i])).Append('"');
+            }
+            sb.Append(']');
+            return sb.ToString();
+        }
+
+        static long UnixMilliseconds()
+        {
+            return (long)(DateTime.UtcNow -
+                new DateTime(1970, 1, 1, 0, 0, 0,
+                    DateTimeKind.Utc)).TotalMilliseconds;
+        }
+
+        static void NoteChoiceHook(string name)
+        {
+            Interlocked.Increment(ref _choiceHookCalls);
+            lock (_branchLogLock)
+            {
+                _choiceHookLast = name ?? "";
+                _choiceHookLastAt = UnixMilliseconds();
+            }
+        }
+
+        static void RecordBranchCaptureError(
+                string stage, Exception error)
+        {
+            Interlocked.Increment(ref _branchCaptureErrors);
+            lock (_branchLogLock)
+            {
+                _branchLastError = stage + ": " + ExceptionSummary(error);
+            }
+            try { WriteRuntimeStatus(_dataDir); }
+            catch { }
+        }
+
+        static void RecordBranchLogError(string message)
+        {
+            Interlocked.Increment(ref _branchLogErrors);
+            lock (_branchLogLock)
+            {
+                _branchLastError = message ?? "";
+            }
+        }
+
+        static void LogBranchEvent(string kind, string detailsJson)
+        {
+            StringBuilder sb = new StringBuilder(256);
+            long now = UnixMilliseconds();
+            sb.Append("{\"t\":").Append(now);
+            sb.Append(",\"kind\":\"").Append(Escape(kind)).Append('"');
+            string scene = "";
+            try
+            {
+                scene = UnityEngine.SceneManagement.SceneManager
+                    .GetActiveScene().name;
+            }
+            catch { }
+            sb.Append(",\"scene\":\"").Append(Escape(scene)).Append('"');
+            if (!string.IsNullOrEmpty(detailsJson))
+                sb.Append(',').Append(detailsJson);
+            sb.Append('}');
+            Interlocked.Increment(ref _branchAttemptCount);
+            lock (_branchLogLock)
+            {
+                _branchLastEvent = kind ?? "";
+                _branchLastAttemptAt = now;
+            }
+            bool written = false;
+            lock (_branchLogLock)
+            {
+                if (_branchSw != null)
+                {
+                    try
+                    {
+                        _branchSw.WriteLine(sb.ToString());
+                        _branchSw.Flush();
+                        written = true;
+                    }
+                    catch (Exception error)
+                    {
+                        RecordBranchLogError(
+                            "writer: " + ExceptionSummary(error));
+                    }
+                }
+            }
+            if (!written && !string.IsNullOrEmpty(_branchPath))
+            {
+                try
+                {
+                    File.AppendAllText(
+                        _branchPath, sb.ToString() + "\n",
+                        new UTF8Encoding(false));
+                    written = true;
+                }
+                catch (Exception error)
+                {
+                    RecordBranchLogError(
+                        "append: " + ExceptionSummary(error));
+                }
+            }
+            if (written)
+            {
+                Interlocked.Increment(ref _branchEventCount);
+                try { WriteRuntimeStatus(_dataDir); }
+                catch { }
+            }
+        }
+
+        static MethodInfo FindMethodByShape(
+                string typeName, string methodName, int parameterCount,
+                string lastParameterTypeName)
+        {
+            try
+            {
+                Type type = AccessTools.TypeByName(typeName);
+                if (type == null) return null;
+                for (Type current = type;
+                        current != null;
+                        current = current.BaseType)
+                {
+                    MethodInfo[] methods = current.GetMethods(
+                        BindingFlags.Public | BindingFlags.NonPublic |
+                        BindingFlags.Instance | BindingFlags.Static |
+                        BindingFlags.DeclaredOnly);
+                    for (int i = 0; i < methods.Length; i++)
+                    {
+                        MethodInfo method = methods[i];
+                        if (!string.Equals(method.Name, methodName,
+                                StringComparison.Ordinal)) continue;
+                        ParameterInfo[] parameters =
+                            method.GetParameters();
+                        if (parameters.Length != parameterCount) continue;
+                        if (!string.IsNullOrEmpty(lastParameterTypeName))
+                        {
+                            Type lastType =
+                                parameters[parameters.Length - 1]
+                                    .ParameterType;
+                            string last = lastType.Name ?? "";
+                            if (last.IndexOf(lastParameterTypeName,
+                                    StringComparison.OrdinalIgnoreCase) < 0)
+                                continue;
+                        }
+                        return method;
+                    }
+                    if (current == current.BaseType)
+                        break;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        static void InvokePostfixPatch(
+                Harmony h, MethodInfo target, HarmonyMethod postfix)
+        {
+            MethodInfo[] all = typeof(Harmony).GetMethods(
+                BindingFlags.Public | BindingFlags.Instance);
+            MethodInfo best = null;
+            for (int i = 0; i < all.Length; i++)
+            {
+                MethodInfo method = all[i];
+                if (method.Name != "Patch") continue;
+                ParameterInfo[] ps = method.GetParameters();
+                if (ps.Length < 4) continue;
+                if (ps[0].ParameterType != typeof(MethodBase)) continue;
+                if (ps[1].ParameterType != typeof(HarmonyMethod)) continue;
+                if (ps[2].ParameterType != typeof(HarmonyMethod)) continue;
+                if (best == null ||
+                        ps.Length > best.GetParameters().Length)
+                    best = method;
+            }
+            if (best == null)
+                throw new Exception("no usable Harmony.Patch postfix overload");
+            ParameterInfo[] bp = best.GetParameters();
+            object[] args = new object[bp.Length];
+            args[0] = target;
+            args[2] = postfix;
+            best.Invoke(h, args);
+        }
+
+        static int PatchCaptureMethod(
+                Harmony h, string typeName, string methodName,
+                int parameterCount, string lastTypeName,
+                string callbackName, bool postfix, int priority)
+        {
+            string label = "choice:" + typeName + "." + methodName;
+            try
+            {
+                MethodInfo target = FindMethodByShape(
+                    typeName, methodName, parameterCount, lastTypeName);
+                if (target == null)
+                {
+                    RecordHook(label, "method_not_found");
+                    return 0;
+                }
+                MethodInfo callback = typeof(VoiceSpy).GetMethod(
+                    callbackName, BindingFlags.Static |
+                    BindingFlags.NonPublic);
+                if (callback == null)
+                {
+                    RecordHook(label, "callback_not_found");
+                    return 0;
+                }
+                HarmonyMethod patch = new HarmonyMethod(callback);
+                patch.priority = priority;
+                if (postfix)
+                    InvokePostfixPatch(h, target, patch);
+                else
+                    InvokePatch(h, target, patch);
+                bool ok = VerifyHook(h, target);
+                RecordHook(label, ok ? "patched" : "patch_not_verified");
+                return ok ? 1 : 0;
+            }
+            catch (Exception e)
+            {
+                RecordHook(label, "failed:" + ExceptionSummary(e));
+                return 0;
+            }
+        }
+
+        static string ExceptionSummary(Exception error)
+        {
+            StringBuilder sb = new StringBuilder();
+            Exception current = error;
+            while (current != null)
+            {
+                if (sb.Length > 0) sb.Append(" -> ");
+                sb.Append(current.Message);
+                current = current.InnerException;
+            }
+            return sb.ToString();
+        }
+
+        static int PatchChoiceCapture(Harmony h)
+        {
+            int n = 0;
+            n += PatchCaptureMethod(
+                h, "Mortal.Core.LeanLocalizationResolver",
+                "GetStoryText", 1, "", "CaptureStoryText", true, 1000);
+            int menu = PatchCaptureMethod(
+                h, "Fungus.MenuDialog", "AddOption",
+                4, "Closure", "CaptureMenuAddOption", true, 0);
+            if (menu == 0)
+            {
+                menu = PatchCaptureMethod(
+                    h, "Mortal.Core.CustomMenuDialog", "AddOption",
+                    4, "Closure", "CaptureMenuAddOption", true, 0);
+            }
+            n += menu;
+            n += PatchCaptureMethod(
+                h, "Fungus.MenuDialog", "CallLuaClosure",
+                2, "", "CaptureMenuClosure", true, 0);
+            n += PatchCaptureMethod(
+                h, "Mortal.Story.DiceMenuDialog", "ExecuteRoll",
+                3, "", "CaptureDiceExecuteRoll", true, 0);
+            n += PatchCaptureMethod(
+                h, "Mortal.Story.DiceMenuDialog", "Setup",
+                4, "", "CaptureDiceSetup", true, 0);
+            n += PatchCaptureMethod(
+                h, "Mortal.Story.DiceMenuDialog", "Roll",
+                1, "", "CaptureDiceRoll", true, 0);
+            n += PatchCaptureMethod(
+                h, "Mortal.Story.DiceMenuDialog", "CheckRevolution",
+                0, "", "CaptureDiceCheck", true, 0);
+            n += PatchCaptureMethod(
+                h, "Mortal.Story.DiceMenuDialog", "PressStartButton",
+                0, "", "CaptureDiceStart", true, 0);
+            n += PatchCaptureMethod(
+                h, "Mortal.Story.DiceMenuDialog", "PressRestartButton",
+                0, "", "CaptureDiceRestart", true, 0);
+            n += PatchCaptureMethod(
+                h, "Mortal.Story.DiceMenuDialog", "PressContinueButton",
+                0, "", "CaptureDiceConfirm", true, 0);
+            n += PatchCaptureMethod(
+                h, "Mortal.Story.DiceMenuDialog", "UseFatePoint",
+                0, "", "CaptureDiceFate", true, 0);
+            return n;
+        }
+
+        static void CaptureStoryText(string key, string __result)
+        {
+            NoteChoiceHook("story_text");
+            try
+            {
+                if (string.IsNullOrEmpty(key) ||
+                        !key.StartsWith("O_",
+                            StringComparison.OrdinalIgnoreCase) ||
+                        string.IsNullOrEmpty(__result))
+                    return;
+                string text = __result.Trim();
+                if (text.Length == 0) return;
+                lock (_choiceMapLock)
+                {
+                    if (_storyTextKeys.Count > 4000)
+                        _storyTextKeys.Clear();
+                    _storyTextKeys[text] = key;
+                }
+            }
+            catch (Exception error)
+            {
+                RecordBranchCaptureError("story_text", error);
+            }
+        }
+
+        static void CaptureMenuAddOption(string __0, object __3)
+        {
+            NoteChoiceHook("menu_option");
+            try
+            {
+                if (__3 == null || string.IsNullOrEmpty(__0)) return;
+                string text = __0.Trim();
+                if (text.Length == 0) return;
+                string key = "";
+                string code = NormalizeOptionEntry(text);
+                lock (_choiceMapLock)
+                {
+                    _storyTextKeys.TryGetValue(text, out key);
+                    if (string.IsNullOrEmpty(key)
+                            && code.StartsWith(
+                                "O_", StringComparison.OrdinalIgnoreCase))
+                        key = code;
+                    if (!string.IsNullOrEmpty(key))
+                    {
+                        if (_optionByClosure.Count > 512)
+                            _optionByClosure.Clear();
+                        _optionByClosure[__3] = new OptionIdentity {
+                            Key = key,
+                            Text = text
+                        };
+                    }
+                }
+                if (string.IsNullOrEmpty(key))
+                {
+                    if (code.Length == 0) return;
+                    LogBranchEvent("menu_option_unmapped",
+                        "\"text\":\"" + Escape(text) + "\"");
+                }
+            }
+            catch (Exception error)
+            {
+                RecordBranchCaptureError("menu_option", error);
+            }
+        }
+
+        static void CaptureMenuClosure(object __1)
+        {
+            NoteChoiceHook("menu_select");
+            try
+            {
+                OptionIdentity info = null;
+                lock (_choiceMapLock)
+                {
+                    if (__1 != null)
+                    {
+                        _optionByClosure.TryGetValue(__1, out info);
+                        _optionByClosure.Remove(__1);
+                    }
+                }
+                if (info != null)
+                {
+                    LogBranchEvent("menu_selected",
+                        "\"key\":\"" + Escape(info.Key) +
+                        "\",\"text\":\"" + Escape(info.Text) +
+                        "\",\"mapped\":true");
+                }
+                else
+                {
+                    LogBranchEvent("menu_selected_unmapped",
+                        "\"mapped\":false");
+                }
+            }
+            catch (Exception error)
+            {
+                RecordBranchCaptureError("menu_select", error);
+            }
+        }
+
+        static string NormalizeOptionEntry(string raw)
+        {
+            string text = (raw ?? "").TrimStart('~');
+            string[] pieces = text.Split('+');
+            if (pieces.Length == 4) text = pieces[1];
+            int bar = text.IndexOf('|');
+            if (bar >= 0) text = text.Substring(0, bar);
+            return text == "x" ? "" : text.Trim();
+        }
+
+        static void CaptureDiceExecuteRoll(
+                string[] __0, int __1, string __2)
+        {
+            NoteChoiceHook("dice_open");
+            try
+            {
+                List<string> keys = new List<string>();
+                if (__0 != null)
+                {
+                    for (int i = 0; i < __0.Length; i++)
+                    {
+                        keys.Add(NormalizeOptionEntry(__0[i]));
+                    }
+                }
+                lock (_choiceMapLock)
+                {
+                    _diceKeys.Clear();
+                    _diceKeys.AddRange(keys);
+                    _diceHeader = __2 ?? "";
+                    _diceKeysAt = UnixMilliseconds();
+                }
+                LogBranchEvent("dice_open",
+                    "\"keys\":" + JsonStringList(keys) +
+                    ",\"destiny_point\":" + __1 +
+                    ",\"header\":\"" + Escape(__2 ?? "") + "\"");
+            }
+            catch (Exception error)
+            {
+                RecordBranchCaptureError("dice_open", error);
+            }
+        }
+
+        static void CaptureDiceSetup(object __instance)
+        {
+            long now = UnixMilliseconds();
+            lock (_choiceMapLock)
+            {
+                if (_diceKeysAt <= 0 || now - _diceKeysAt > 60000)
+                {
+                    _diceKeys.Clear();
+                    _diceHeader = "";
+                }
+            }
+            CaptureDiceState(__instance, "dice_setup");
+        }
+
+        static void CaptureDiceRoll(object __instance)
+        {
+            CaptureDiceState(__instance, "dice_roll");
+        }
+
+        static void CaptureDiceCheck(object __instance)
+        {
+            CaptureDiceState(__instance, "dice_check");
+        }
+
+        static void CaptureDiceState(
+                object instance, string kind)
+        {
+            NoteChoiceHook(kind);
+            try
+            {
+                if (instance == null) return;
+                Type type = instance.GetType();
+                int selection = GetFieldInt(
+                    type, instance, "_resultSelection");
+                int rangeIndex = GetFieldInt(
+                    type, instance, "_currentDiceRangeIndex");
+                int resultCount = GetFieldInt(
+                    type, instance, "_resultCount");
+                string header = GetFieldString(type, instance, "_header");
+                List<string> keys = new List<string>();
+                lock (_choiceMapLock)
+                {
+                    keys.AddRange(_diceKeys);
+                    if (string.IsNullOrEmpty(header)) header = _diceHeader;
+                }
+                int index = selection >= 1 && selection <= keys.Count
+                    ? selection - 1 : -1;
+                string key = index >= 0 && index < keys.Count
+                    ? keys[index] : "";
+                LogBranchEvent(kind,
+                    "\"selection\":" + selection +
+                    ",\"index\":" + index +
+                    ",\"key\":\"" + Escape(key) +
+                    "\",\"result_count\":" + resultCount +
+                    ",\"range_index\":" + rangeIndex +
+                    ",\"header\":\"" + Escape(header ?? "") + "\"");
+            }
+            catch (Exception error)
+            {
+                RecordBranchCaptureError(kind, error);
+            }
+        }
+
+        static void CaptureDiceStart(object __instance)
+        {
+            CaptureDiceState(__instance, "dice_start");
+        }
+
+        static void CaptureDiceRestart(object __instance)
+        {
+            CaptureDiceState(__instance, "dice_restart");
+        }
+
+        static void CaptureDiceConfirm(object __instance)
+        {
+            CaptureDiceState(__instance, "dice_confirm");
+        }
+
+        static void CaptureDiceFate(object __instance)
+        {
+            CaptureDiceState(__instance, "dice_fate");
         }
 
         static void Patch()
@@ -340,7 +938,11 @@ namespace LomVoice
                 n += PatchScript(h, "MoonSharp.Interpreter.Script:DoString");
                 n += PatchScript(h, "MoonSharp.Interpreter.Script:LoadString");
             }
+            int observed = 0;
+            observed += PatchChoiceCapture(h);
             Instance.Logger.LogInfo("[LomVoice] hooks installed: " + n);
+            Instance.Logger.LogInfo(
+                "[LomVoice] choice capture hooks: " + observed);
             if (n < 6)
                 Instance.Logger.LogWarning(
                     "[LomVoice] required hooks incomplete, see plugin_runtime.json");

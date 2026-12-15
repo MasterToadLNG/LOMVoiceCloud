@@ -42,6 +42,7 @@ import project_info as project_info_content
 
 
 BREEZE_INVITE_URL = 'https://breezeblue.ai/zh?code=JLANPM'
+STEAM_GAME_APP_ID = '1859910'
 USER_VOICE_GUIDE = (
     '填写自己的 Breeze API Key，扫描同名个人音色后启用，'
     '使用个人账号积分；Key 仅保存在本机，不上传平台网关。\n\n'
@@ -105,6 +106,20 @@ USER_LOG_MARKERS = (
     '[重新生成]',
     '[问题标记]',
 )
+
+
+def steam_launch_url(app_id=STEAM_GAME_APP_ID):
+    return 'steam://rungameid/%s' % app_id
+
+
+def launch_game_via_steam(app_id=STEAM_GAME_APP_ID):
+    url = steam_launch_url(app_id)
+    if hasattr(os, 'startfile'):
+        os.startfile(url)
+        return url
+    if webbrowser.open(url, new=2):
+        return url
+    raise OSError('无法调用 Steam 启动协议')
 USER_LOG_ERROR_MARKERS = (
     '[未匹配]',
     '[启动失败]',
@@ -1260,6 +1275,24 @@ class VoiceApp:
                 text='修复运行组件', state='normal')
             self._append_log('[运行组件] 检查失败：%s' % exc)
             return
+        runtime_kind = str(state.get('runtime_kind') or '')
+        if runtime_kind == 'bepinex6':
+            if state['complete'] and state.get('plugin_supported'):
+                text = (
+                    '运行组件：已检测到 BepInEx 6'
+                    '（LOMAssistant 兼容加载）')
+            elif state['complete']:
+                text = '运行组件：BepInEx 6 需配合 LOMAssistant 使用'
+            elif state.get('missing'):
+                text = (
+                    '运行组件：BepInEx 6 不完整（缺少 %d 个核心文件）'
+                    % len(state['missing']))
+            else:
+                text = '运行组件：BepInEx 6 不可用'
+            self.runtime_var.set(text)
+            self.runtime_button.configure(
+                text='保留现有组件', state='disabled')
+            return
         if not state['package_available']:
             self.runtime_var.set('运行组件：产品未内置 BepInEx')
             self.runtime_button.configure(
@@ -1272,12 +1305,13 @@ class VoiceApp:
                     % bepinex_install.BEPINEX_VERSION)
             else:
                 self.runtime_var.set(
-                    '运行组件：已检测到 BepInEx，如异常可点击修复')
+                    '运行组件：已检测到 BepInEx 5，如异常可点击修复')
             self.runtime_button.configure(
                 text='修复运行组件', state='normal')
         else:
             missing = len(state['missing'])
-            if missing >= len(bepinex_install.REQUIRED_FILES):
+            if (runtime_kind == 'unknown'
+                    or missing >= len(bepinex_install.REQUIRED_FILES)):
                 text = '运行组件：未安装'
             else:
                 text = '运行组件：不完整（缺少 %d 个核心文件）' % missing
@@ -1298,6 +1332,15 @@ class VoiceApp:
             return False
         state = bepinex_install.inspect_runtime(
             ROOT, self.game_var.get().strip())
+        if state.get('runtime_kind') == 'bepinex6':
+            messagebox.showinfo(
+                '保留现有运行组件',
+                '当前游戏使用 BepInEx 6。为避免导致 LOMAssistant 不可用，'
+                '产品不会安装或覆盖 BepInEx 5。\n\n'
+                '请保留现有 BepInEx 6 和 LOMAssistant；台词插件会由'
+                'LOMAssistant 的兼容层加载。')
+            self._refresh_runtime_status()
+            return False
         if state['complete'] and state['bundle_match']:
             detail = '当前运行组件已完整，是否重新覆盖修复？'
         elif state['complete']:
@@ -1341,6 +1384,25 @@ class VoiceApp:
     def _ensure_runtime_ready(self):
         game = self.game_var.get().strip()
         state = bepinex_install.inspect_runtime(ROOT, game)
+        if state.get('runtime_kind') == 'bepinex6':
+            if state['complete'] and state.get('plugin_supported'):
+                bepinex_install.register_game(
+                    game, runtime_paths.user_root())
+                return True
+            if state['complete']:
+                messagebox.showerror(
+                    '需要 LOMAssistant 兼容层',
+                    '当前游戏使用 BepInEx 6。台词插件需要通过 LOMAssistant'
+                    '的 BepInEx 5 兼容层加载。\n\n'
+                    '请先安装 LOMAssistant，再重新启动配音。产品不会'
+                    '安装 BepInEx 5 覆盖现有组件。')
+            else:
+                messagebox.showerror(
+                    'BepInEx 6 不完整',
+                    '检测到 BepInEx 6，但核心文件不完整。为避免破坏'
+                    ' LOMAssistant，产品不会自动降级为 BepInEx 5。\n\n'
+                    '请先修复 BepInEx 6 和 LOMAssistant，再重新启动配音。')
+            return False
         if state['complete']:
             bepinex_install.register_game(
                 game, runtime_paths.user_root())
@@ -1901,13 +1963,24 @@ class VoiceApp:
         if not exe.is_file():
             messagebox.showerror('游戏目录无效', '找不到：%s' % exe)
             return
+        if plugin_install.is_game_running():
+            messagebox.showinfo(
+                '游戏正在运行',
+                '当前已经有 Mortal.exe 在运行，请直接切换到游戏窗口。\n\n'
+                '如果看不到窗口，请先从任务管理器确认是否需要结束旧进程。')
+            return
         if not self._ensure_plugin_installed():
             return
         try:
-            subprocess.Popen([str(exe)], cwd=game)
-            self._append_log('[UI] 已启动游戏：%s' % exe)
+            launch_game_via_steam()
+            self._append_log(
+                '[UI] 已请求 Steam 启动游戏：AppID %s'
+                % STEAM_GAME_APP_ID)
         except Exception as exc:
-            messagebox.showerror('启动游戏失败', str(exc))
+            messagebox.showerror(
+                '启动游戏失败',
+                '无法通过 Steam 启动游戏。\n\n'
+                '请确认 Steam 已安装并保持运行。\n%s' % exc)
 
     def _ensure_plugin_installed(self):
         game = self.game_var.get().strip()
