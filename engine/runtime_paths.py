@@ -18,6 +18,9 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 PRODUCT_MARKER = APP_ROOT / 'product.json'
 DEFAULT_PLAYBACK_VOLUME_PERCENT = 100
 MAX_PLAYBACK_VOLUME_PERCENT = 125
+DEFAULT_PLAYBACK_SPEED = 1.0
+MIN_PLAYBACK_SPEED = 0.5
+MAX_PLAYBACK_SPEED = 3.0
 
 
 def _env_path(name):
@@ -144,6 +147,21 @@ def playback_volume_percent():
     except (TypeError, ValueError):
         percent = DEFAULT_PLAYBACK_VOLUME_PERCENT
     return max(0, min(MAX_PLAYBACK_VOLUME_PERCENT, int(round(percent))))
+
+
+def playback_speed():
+    """Return the global local playback speed, clamped to 0.5-3.0."""
+    value = os.environ.get('HUOXIA_PLAYBACK_SPEED')
+    if value is None:
+        value = load_config().get('playback_speed')
+    try:
+        speed = float(value)
+    except (TypeError, ValueError):
+        speed = DEFAULT_PLAYBACK_SPEED
+    if speed != speed or speed in (float('inf'), float('-inf')):
+        speed = DEFAULT_PLAYBACK_SPEED
+    return round(
+        max(MIN_PLAYBACK_SPEED, min(MAX_PLAYBACK_SPEED, speed)), 2)
 
 
 def product_info():

@@ -178,7 +178,12 @@ def current_line_action_text(event, running=True, regenerating=False,
         return '当前台词：等待台词播放'
     if event.get('can_regenerate_personal'):
         return '当前台词：个人音色，可本地重新生成'
-    return '当前台词：官方声线，仅维护者可重新生成'
+    return '当前台词：云端声线，仅维护者可重新生成'
+
+
+def format_playback_speed(speed):
+    value = round(float(speed or 1.0), 2)
+    return '整体播放语速：%.2fx（下一句生效）' % value
 
 
 class VoiceApp:
@@ -220,6 +225,11 @@ class VoiceApp:
             value='整体配音音量：%d%%'
             % runtime_paths.playback_volume_percent())
         self._volume_save_after = None
+        speed = runtime_paths.playback_speed()
+        self.playback_speed_var = tk.DoubleVar(value=speed)
+        self.playback_speed_text_var = tk.StringVar(
+            value=format_playback_speed(speed))
+        self._speed_save_after = None
         self.runtime_var = tk.StringVar(value='运行组件：请选择游戏目录')
         self.status_var = tk.StringVar(value='未连接')
         self.usage_var = tk.StringVar(value='邀请码积分：未验证')
@@ -407,6 +417,22 @@ class VoiceApp:
         ttk.Button(
             volume_row, text='恢复100%',
             command=self._reset_volume).pack(side='left', padx=(6, 0))
+        speed_row = ttk.Frame(status)
+        speed_row.pack(fill='x', pady=(6, 0))
+        ttk.Label(speed_row, text='整体播放语速').pack(side='left')
+        self.playback_speed_scale = ttk.Scale(
+            speed_row, from_=runtime_paths.MIN_PLAYBACK_SPEED,
+            to=runtime_paths.MAX_PLAYBACK_SPEED,
+            variable=self.playback_speed_var,
+            command=self._on_speed_changed)
+        self.playback_speed_scale.pack(
+            side='left', fill='x', expand=True, padx=(8, 8))
+        ttk.Label(
+            speed_row, textvariable=self.playback_speed_text_var,
+            foreground='#555', width=28).pack(side='left')
+        ttk.Button(
+            speed_row, text='恢复1.0x',
+            command=self._reset_speed).pack(side='left', padx=(6, 0))
         controls = ttk.Frame(status)
         controls.pack(fill='x', pady=(8, 0))
         self.start_button = ttk.Button(
@@ -420,10 +446,6 @@ class VoiceApp:
             controls, text='安装更新', command=self._install_update,
             state='disabled')
         self.update_button.pack(side='left', padx=(0, 6))
-        self.diagnostic_button = ttk.Button(
-            controls, text='导出诊断包',
-            command=self._export_diagnostics)
-        self.diagnostic_button.pack(side='right', padx=(6, 0))
 
         user_voice_frame = ttk.LabelFrame(
             user_voice_page, text='个人音色库（可选）', padding=10)
@@ -474,6 +496,10 @@ class VoiceApp:
         ttk.Button(
             log_tools, text='清空当前显示',
             command=self._clear_log_display).pack(side='right')
+        self.diagnostic_button = ttk.Button(
+            log_tools, text='导出诊断包',
+            command=self._export_diagnostics)
+        self.diagnostic_button.pack(side='right', padx=(0, 6))
 
         tts_actions = ttk.Frame(log_page)
         tts_actions.pack(fill='x', pady=(0, 6))
@@ -966,6 +992,43 @@ class VoiceApp:
             '整体配音音量：%d%%（下一句生效）' % percent)
         self._persist_volume()
 
+    def _on_speed_changed(self, value):
+        speed = max(
+            runtime_paths.MIN_PLAYBACK_SPEED,
+            min(runtime_paths.MAX_PLAYBACK_SPEED,
+                round(float(value), 2)))
+        self.playback_speed_text_var.set(format_playback_speed(speed))
+        if self._speed_save_after is not None:
+            try:
+                self.root.after_cancel(self._speed_save_after)
+            except Exception:
+                pass
+        self._speed_save_after = self.root.after(
+            350, self._persist_speed)
+
+    def _persist_speed(self):
+        self._speed_save_after = None
+        speed = max(
+            runtime_paths.MIN_PLAYBACK_SPEED,
+            min(runtime_paths.MAX_PLAYBACK_SPEED,
+                round(float(self.playback_speed_var.get()), 2)))
+        runtime_paths.save_config({
+            'playback_speed': speed,
+        })
+        self.playback_speed_text_var.set(format_playback_speed(speed))
+
+    def _reset_speed(self):
+        if self._speed_save_after is not None:
+            try:
+                self.root.after_cancel(self._speed_save_after)
+            except Exception:
+                pass
+            self._speed_save_after = None
+        speed = runtime_paths.DEFAULT_PLAYBACK_SPEED
+        self.playback_speed_var.set(speed)
+        self.playback_speed_text_var.set(format_playback_speed(speed))
+        self._persist_speed()
+
     def _export_diagnostics(self):
         if self.exporting_diagnostics:
             return
@@ -1060,6 +1123,10 @@ class VoiceApp:
             'output_device': self._selected_output_device(),
             'playback_volume_percent': max(
                 0, min(125, int(round(self.volume_var.get())))),
+            'playback_speed': max(
+                runtime_paths.MIN_PLAYBACK_SPEED,
+                min(runtime_paths.MAX_PLAYBACK_SPEED,
+                    round(float(self.playback_speed_var.get()), 2))),
         }
         entered_key = self.user_key_var.get().strip()
         if entered_key:
