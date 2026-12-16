@@ -64,13 +64,13 @@ USER_VOICE_GUIDE = (
     '个人音色只替换对应角色，不影响共用其他声线的角色。')
 
 
-def format_invite_validity(expires_at, now=None):
+def format_invite_validity(expires_at, now=None, label='邀请码'):
     try:
         expires_at = int(expires_at or 0)
     except (TypeError, ValueError):
         expires_at = 0
     if not expires_at:
-        return '邀请码有效期：永久'
+        return '%s有效期：永久' % label
     current = time.time() if now is None else float(now)
     remaining = max(0, expires_at - current)
     if remaining >= 86400:
@@ -85,7 +85,8 @@ def format_invite_validity(expires_at, now=None):
         remaining_text = '剩余不足1分钟'
     expire_text = datetime.fromtimestamp(expires_at).strftime(
         '%Y-%m-%d %H:%M')
-    return '邀请码有效期：至 %s（%s）' % (expire_text, remaining_text)
+    return '%s有效期：至 %s（%s）' % (
+        label, expire_text, remaining_text)
 
 
 def format_user_credit_status(status):
@@ -175,6 +176,21 @@ def log_connection_manifest(provider, slot_count, manifest, sync_error=''):
         slots=int(slot_count or 0),
         manifest=str(manifest or '?'),
         sync_error=str(sync_error or ''))
+
+
+def log_invite_usage(usage):
+    """Record invite credit usage in technical logs, never in the UI."""
+    usage = usage or {}
+    app_log.event(
+        'ui', 'invite_usage',
+        plan_name=str(usage.get('plan_name') or ''),
+        credits_used=float(usage.get('invite_credits_used') or 0.0),
+        credits_limit=float(usage.get('invite_credits_limit') or 0.0),
+        credits_remaining=(
+            float(usage.get('invite_credits_remaining'))
+            if usage.get('invite_credits_remaining') is not None else None),
+        generation_exhausted=bool(usage.get('generation_exhausted')),
+        expires_at=int(usage.get('invite_expires_at') or 0))
 
 
 def build_voice_command(python_executable, live_tts_path, output_device):
@@ -360,7 +376,6 @@ class VoiceApp:
         self.compatibility_var = self._ui_var(
             value='兼容矩阵：等待选择游戏目录')
         self.status_var = self._ui_var(value='未连接')
-        self.usage_var = self._ui_var(value='邀请码积分：未验证')
         self.validity_var = self._ui_var(value='邀请码有效期：未验证')
         self.cache_status_var = self._ui_var(
             value=cache_status_text('', self._cache_counts))
@@ -695,11 +710,8 @@ class VoiceApp:
             status, textvariable=self.status_var,
             style='Card.TLabel').pack(anchor='w')
         ttk.Label(
-            status, textvariable=self.usage_var,
-            style='CardMuted.TLabel').pack(anchor='w', pady=(3, 0))
-        ttk.Label(
             status, textvariable=self.validity_var,
-            style='CardMuted.TLabel').pack(anchor='w')
+            style='CardMuted.TLabel').pack(anchor='w', pady=(3, 0))
         ttk.Label(
             status, textvariable=self.update_var,
             style='CardMuted.TLabel').pack(anchor='w')
@@ -1926,13 +1938,10 @@ class VoiceApp:
         try:
             data, token_payload, payload, usage = self._verify_connection(
                 base, invite_code)
-            self._update_usage_label(usage)
+            self._update_invite_state(usage)
             slots = len((payload.get('voice_slots') or {}).get('slots') or [])
-            if usage.get('invite_credits_exhausted'):
-                self._ui_status('已连接 | 邀请码积分已用完')
-            else:
-                self._ui_status(connection_status_text(
-                    data.get('provider'), slots))
+            self._ui_status(connection_status_text(
+                data.get('provider'), slots))
             log_connection_manifest(
                 data.get('provider'), slots,
                 payload.get('version', '?'),
@@ -2130,27 +2139,12 @@ class VoiceApp:
         self.updating = True
         self.root.destroy()
 
-    def _update_usage_label(self, usage):
+    def _update_invite_state(self, usage):
         usage = usage or {}
-        invite_used = float(usage.get('invite_credits_used') or 0)
-        invite_limit = float(usage.get('invite_credits_limit') or 0)
-        invite_remaining = max(0.0, invite_limit - invite_used)
-        daily_used = float(usage.get('credits_used') or 0)
-        daily_limit = float(usage.get('credits_limit') or 0)
-        invite_text = (
-            '不限（已用 %.2f）' % invite_used
-            if invite_limit <= 0
-            else '已用 %.2f / 总额 %.2f（剩余 %.2f）'
-            % (invite_used, invite_limit, invite_remaining))
-        daily_text = (
-            '本客户端今日积分：已用 %.2f（不限）' % daily_used
-            if daily_limit <= 0
-            else '本客户端今日积分：%.2f / %.2f'
-            % (daily_used, daily_limit))
-        self.usage_var.set(
-            '邀请码累计积分：%s | %s' % (invite_text, daily_text))
+        plan_name = str(usage.get('plan_name') or '体验券')
         self.validity_var.set(format_invite_validity(
             usage.get('invite_expires_at') or 0))
+        log_invite_usage(dict(usage, plan_name=plan_name))
 
     def _ui_status(self, text):
         self.root.after(0, lambda: self.status_var.set(text))
@@ -2225,14 +2219,7 @@ class VoiceApp:
 
     def _preflight_ready(self, usage):
         self.validating = False
-        self._update_usage_label(usage)
-        if usage.get('invite_credits_exhausted'):
-            used = float(usage.get('invite_credits_used') or 0)
-            limit = float(usage.get('invite_credits_limit') or 0)
-            self._preflight_failed(
-                '邀请码积分已用完：已用 %.2f / 总额 %.2f。请创建新邀请码。'
-                % (used, limit))
-            return
+        self._update_invite_state(usage)
         self._launch_voice_process()
 
     def _preflight_failed(self, message):
