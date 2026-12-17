@@ -274,6 +274,18 @@ def scene_location_from_session(payload):
         return None
 
 
+def resolved_scene_context(script, line_index):
+    """Return only a context confirmed for the current line."""
+    value = str(script or '').strip()
+    try:
+        index = int(line_index)
+    except (TypeError, ValueError):
+        index = -1
+    if not value or index < 0:
+        return '', -1
+    return value, index
+
+
 def branch_prefetch_job(row, seq, obj, generation):
     """Normalize one server branch head into a prefetch job or ``None``."""
     if not isinstance(row, dict):
@@ -2771,10 +2783,8 @@ def main():
                              or (state.get('observed') or {}).get(info_oid.get('speaker') or '')
                              or scene_spk or speaker or fallback_name)
             prompt_speaker = '' if fallback_name else speaker
-            resolved_script = located_script or state.get('script') or ''
-            resolved_index = (
-                located_index if located_index >= 0
-                else int(state.get('idx') or -1))
+            resolved_script, resolved_index = resolved_scene_context(
+                located_script, located_index)
             plan = build_plan_safe(
                 '实时',
                 lookup_text, prompt_speaker, info_oid, oid,
@@ -2887,7 +2897,12 @@ def main():
                         spk=speaker or cache_spk,
                         oid=oid, ref=vid, design=info_oid.get('design', ''),
                         dur=meta.get('dur', 0), text=cleaned[:120],
-                        script=state.get('script') or '', art=art_obj or '',
+                        script=resolved_script, art=art_obj or '',
+                        line_index=resolved_index,
+                        content_scope=plan.content_scope,
+                        official_match_reason=plan.official_match_reason,
+                        classification_policy=plan.classification_policy,
+                        generation_allowed=plan.generation_allowed,
                         voice_slot=info_oid.get('cloud_slot') or '',
                         voice_name=slot_names.get(
                             info_oid.get('cloud_slot') or '', ''),
@@ -2900,6 +2915,13 @@ def main():
                         or info_oid.get('portrait_match') or {})
                 except Exception:
                     pass
+                continue
+
+            if not getattr(plan, 'generation_allowed', True):
+                stats['skip'] += 1
+                print(
+                    '  [跳过] 原版上下文无法确认，未提交云端生成：%s'
+                    % cleaned[:18], flush=True)
                 continue
 
             request_started = time.time()
@@ -3143,7 +3165,12 @@ def main():
                         src='reuse', key=cache_key, spk=speaker or cache_spk,
                         oid=oid, ref=vid, design=info_oid.get('design', ''),
                         dur=round(dur, 2), text=cleaned[:120],
-                        script=state.get('script') or '', art=art_obj or '',
+                        script=resolved_script, art=art_obj or '',
+                        line_index=resolved_index,
+                        content_scope=plan.content_scope,
+                        official_match_reason=plan.official_match_reason,
+                        classification_policy=plan.classification_policy,
+                        generation_allowed=plan.generation_allowed,
                         voice_slot=info_oid.get('cloud_slot') or '',
                         voice_name=slot_names.get(
                             info_oid.get('cloud_slot') or '', ''),
@@ -3240,8 +3267,14 @@ def main():
                                    key=key, spk=cache_spk or speaker, oid=oid,
                                    ref=vid, design=info_oid.get('design', ''), instr=ins,
                                    dur=round(dur, 2), text=cleaned[:120],
-                                   script=state.get('script') or '',
-                                   line_index=int(state.get('idx') or -1),
+                                   script=resolved_script,
+                                   line_index=resolved_index,
+                                   content_scope=plan.content_scope,
+                                   official_match_reason=(
+                                       plan.official_match_reason),
+                                   classification_policy=(
+                                       plan.classification_policy),
+                                   generation_allowed=plan.generation_allowed,
                                    art=art_obj or '',
                                    voice_slot=info_oid.get('cloud_slot') or '',
                                    voice_name=slot_names.get(info_oid.get('cloud_slot') or '', ''),

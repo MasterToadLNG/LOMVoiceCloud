@@ -20,6 +20,7 @@ TRANSPORT_ERRORS = (
     requests.exceptions.ConnectTimeout,
     requests.exceptions.ChunkedEncodingError,
 )
+CLIENT_CAPABILITIES = ['official_context_v2']
 
 
 class GatewayError(RuntimeError):
@@ -110,8 +111,8 @@ class GatewayEngine:
         self.last_cache_key = ''
         if not self.base_url:
             raise ValueError('网关地址不能为空')
-        if not self.invite_code:
-            raise ValueError('网关邀请码不能为空')
+        if not self.client_id:
+            raise ValueError('客户端标识不能为空')
         self._refresh_token(force=True)
         self._fetch_manifest()
         self._slots = self._load_slot_map(
@@ -358,6 +359,7 @@ class GatewayEngine:
             'settings': voice_settings or {},
             'prompt_policy_version': prompt_policy_version or 'p2',
             'generation_ticket': generation_ticket or '',
+            'client_capabilities': list(CLIENT_CAPABILITIES),
         }
         # 清除本线程上一次请求的状态，避免响应缺少缓存头时误报为命中。
         self.last_cache_status = ''
