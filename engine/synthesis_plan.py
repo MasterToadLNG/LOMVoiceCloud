@@ -39,3 +39,5 @@ class SynthesisPlan:
     credit_cost: float = 0.0
     prefetch_allowed: bool = True
     generation_allowed: bool = True
+    official_match_reason: str = ''
+    classification_policy: str = ''

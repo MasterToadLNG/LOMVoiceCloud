@@ -162,10 +162,11 @@ def user_visible_log(text):
     return None
 
 
-def connection_status_text(provider, slot_count):
+def connection_status_text(provider, slot_count, has_invite=True):
     """User-facing connection state without internal manifest diagnostics."""
-    return '已连接 | 邀请码有效 | provider=%s | 云端槽位=%d' % (
-        str(provider or ''), int(slot_count or 0))
+    access = '邀请码有效' if has_invite else '公开账号'
+    return '已连接 | %s | provider=%s | 云端槽位=%d' % (
+        access, str(provider or ''), int(slot_count or 0))
 
 
 def log_connection_manifest(provider, slot_count, manifest, sync_error=''):
@@ -376,7 +377,7 @@ class VoiceApp:
         self.compatibility_var = self._ui_var(
             value='兼容矩阵：等待选择游戏目录')
         self.status_var = self._ui_var(value='未连接')
-        self.validity_var = self._ui_var(value='邀请码有效期：未验证')
+        self.validity_var = self._ui_var(value='访问状态：未验证')
         self.mod_credit_var = self._ui_var(value='MOD 积分：未验证')
         self.cache_status_var = self._ui_var(
             value=cache_status_text('', self._cache_counts))
@@ -630,7 +631,7 @@ class VoiceApp:
                 style='CardMuted.TLabel').pack(anchor='w')
             form_row += 1
 
-        ttk.Label(form, text='邀请码', style='Card.TLabel').grid(
+        ttk.Label(form, text='邀请码（可选）', style='Card.TLabel').grid(
             row=form_row, column=0, sticky='w', padx=(0, 8), pady=4)
         ttk.Entry(form, textvariable=self.invite_var, show='*').grid(
             row=form_row, column=1, sticky='ew', pady=4)
@@ -1274,9 +1275,6 @@ class VoiceApp:
         if not base:
             self.project_info_status_var.set('项目说明：服务地址未配置')
             return
-        if not invite_code:
-            self.project_info_status_var.set('项目说明：请先填写邀请码')
-            return
         self.project_info_status_var.set('项目说明：正在刷新...')
         threading.Thread(
             target=self._refresh_project_info_worker,
@@ -1626,8 +1624,8 @@ class VoiceApp:
         try:
             base = self.gateway_var.get().strip().rstrip('/')
             invite_code = self.invite_var.get().strip()
-            if not base or not invite_code:
-                raise RuntimeError('请先填写云端网关和邀请码')
+            if not base:
+                raise RuntimeError('请先配置云端网关')
             _data, _token, payload, _usage = self._verify_connection(
                 base, invite_code)
             obj = payload.get('obj_map') or {}
@@ -1935,17 +1933,13 @@ class VoiceApp:
             self.log_queue.put(
                 '[UI] 测试失败：产品包未配置云端网关地址。')
             return
-        if not invite_code:
-            self._ui_status('请填写邀请码')
-            self.log_queue.put('[UI] 测试失败：邀请码为空。')
-            return
         try:
             data, token_payload, payload, usage = self._verify_connection(
                 base, invite_code)
             self._update_invite_state(usage)
             slots = len((payload.get('voice_slots') or {}).get('slots') or [])
             self._ui_status(connection_status_text(
-                data.get('provider'), slots))
+                data.get('provider'), slots, bool(invite_code)))
             log_connection_manifest(
                 data.get('provider'), slots,
                 payload.get('version', '?'),
@@ -1955,8 +1949,9 @@ class VoiceApp:
             self._check_project_info(
                 base, token_payload.get('access_token') or '')
         except InviteCodeError as exc:
-            self._ui_status('邀请码无效')
-            self.log_queue.put('[UI] 邀请码无效：%s' % exc)
+            label = '邀请码无效' if invite_code else '公开访问暂未开放'
+            self._ui_status(label)
+            self.log_queue.put('[UI] %s：%s' % (label, exc))
         except Exception as exc:
             self._ui_status('连接失败：%s' % str(exc)[:100])
             self.log_queue.put('[UI] 连接失败：%s' % exc)
@@ -2146,8 +2141,11 @@ class VoiceApp:
     def _update_invite_state(self, usage):
         usage = usage or {}
         plan_name = str(usage.get('plan_name') or '体验券')
-        self.validity_var.set(format_invite_validity(
-            usage.get('invite_expires_at') or 0))
+        if usage.get('access_type') == 'public':
+            self.validity_var.set('访问状态：公开账号')
+        else:
+            self.validity_var.set(format_invite_validity(
+                usage.get('invite_expires_at') or 0))
         mod_var = getattr(self, 'mod_credit_var', None)
         if mod_var is not None and usage.get('mod_credits_balance') is not None:
             mod_var.set('MOD 积分：%.2f' % float(
@@ -2183,9 +2181,6 @@ class VoiceApp:
                 '服务地址未配置',
                 '产品包未配置云端网关地址，请联系发布者更新软件。')
             return
-        if not invite_code:
-            messagebox.showerror('邀请码无效', '请先填写邀请码。')
-            return
         if self.use_user_voice_var.get():
             state = user_voice.load_state()
             if not user_voice.load_api_key() or not (state.get('matches') or {}):
@@ -2197,8 +2192,8 @@ class VoiceApp:
         self._show_live_log()
         self.validating = True
         self.start_button.configure(state='disabled')
-        self.status_var.set('正在验证邀请码...')
-        self.log_queue.put('[UI] 启动前验证邀请码...')
+        self.status_var.set('正在验证访问权限...')
+        self.log_queue.put('[UI] 启动前验证访问权限...')
         threading.Thread(
             target=self._preflight_worker,
             args=(self.gateway_var.get().strip().rstrip('/'), invite_code),
@@ -2238,7 +2233,7 @@ class VoiceApp:
         self.validating = False
         self.start_button.configure(
             state='normal' if self._game_valid() else 'disabled')
-        self.status_var.set('未启动：邀请码或网关不可用')
+        self.status_var.set('未启动：访问权限或网关不可用')
         self._append_log('[UI] 启动已取消：%s' % message)
         messagebox.showerror('无法启动配音', message)
 

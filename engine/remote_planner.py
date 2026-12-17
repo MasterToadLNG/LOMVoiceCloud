@@ -12,6 +12,9 @@ from synthesis_plan import SynthesisPlan
 import text_normalizer
 
 
+CLIENT_CAPABILITIES = ['official_context_v2']
+
+
 class RemotePlanner:
     def __init__(self, gateway_engine, local_planner, user_voice_matches=None,
                  user_account_fingerprint='', strict=False):
@@ -88,6 +91,7 @@ class RemotePlanner:
             'script_variant': source_script_variant,
             'user_voice_matches': self.user_voice_matches,
             'user_account_fingerprint': self.user_account_fingerprint,
+            'client_capabilities': list(CLIENT_CAPABILITIES),
         }
         cache_key = self._cache_key(payload)
         data = self._cached(cache_key)
@@ -170,6 +174,10 @@ class RemotePlanner:
                 data.get('prefetch_allowed', True)),
             generation_allowed=bool(
                 data.get('generation_allowed', True)),
+            official_match_reason=str(
+                data.get('official_match_reason') or ''),
+            classification_policy=str(
+                data.get('classification_policy') or ''),
         )
 
     def prefetch_plan(self, payload):

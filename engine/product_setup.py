@@ -89,13 +89,11 @@ def _interactive(config, gateway_url=''):
     }
     if gateway_url:
         invite_value = config.get('gateway_invite_code') or ''
-        prompt = '网关邀请码'
+        prompt = '网关邀请码（可选，直接回车使用公开账号）'
         if invite_value:
             prompt += ' [保留现有配置]'
         entered = input('%s：' % prompt).strip()
         invite_value = entered or invite_value
-        if not invite_value:
-            raise SystemExit('网关邀请码不能为空')
         values.update({
             'gateway_url': gateway_url.rstrip('/'),
             'gateway_invite_code': invite_value,
