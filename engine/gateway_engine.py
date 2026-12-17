@@ -333,8 +333,20 @@ class GatewayEngine:
         return self._post_plan_payload(
             '/test/feedback/problem', payload, '提交问题标记')
 
+    def credit_summary(self):
+        token = self._refresh_token()
+        response = self._send(
+            'get', '/test/credits',
+            headers={'Authorization': 'Bearer ' + token}, timeout=15.0)
+        if response.status_code != 200:
+            raise GatewayError(
+                '读取 MOD 积分失败：HTTP %s' % response.status_code,
+                response.status_code)
+        return response.json()
+
     def _tts(self, text, instruction=None, voice_id=None, voice_settings=None,
-             identity='', style='', prompt_policy_version='p2'):
+             identity='', style='', prompt_policy_version='p2',
+             generation_ticket=''):
         if not voice_id:
             raise GatewayError('网关合成需要 voice_id')
         body = {
@@ -345,6 +357,7 @@ class GatewayEngine:
             'style': style or '',
             'settings': voice_settings or {},
             'prompt_policy_version': prompt_policy_version or 'p2',
+            'generation_ticket': generation_ticket or '',
         }
         # 清除本线程上一次请求的状态，避免响应缺少缓存头时误报为命中。
         self.last_cache_status = ''
@@ -399,27 +412,32 @@ class GatewayEngine:
 
     def synth(self, text, instruction=None, voice_id=None, output_format='wav',
               voice_settings=None, identity='', style='',
-              prompt_policy_version='p2'):
+              prompt_policy_version='p2', generation_ticket=''):
         return self._tts(
             text, instruction=instruction, voice_id=voice_id,
             voice_settings=voice_settings, identity=identity, style=style,
-            prompt_policy_version=prompt_policy_version)
+            prompt_policy_version=prompt_policy_version,
+            generation_ticket=generation_ticket)
 
     def synth_chunked(self, text, instruction=None, voice_id=None,
                       voice_settings=None, max_chars=1000, identity='',
-                      style='', prompt_policy_version='p2'):
+                      style='', prompt_policy_version='p2',
+                      generation_ticket=''):
         return self.synth(
             text, instruction=instruction, voice_id=voice_id,
             voice_settings=voice_settings, identity=identity, style=style,
-            prompt_policy_version=prompt_policy_version)
+            prompt_policy_version=prompt_policy_version,
+            generation_ticket=generation_ticket)
 
     def synth_stream(self, text, instruction=None, voice_id=None,
                      voice_settings=None, identity='', style='',
-                     prompt_policy_version='p2'):
+                     prompt_policy_version='p2',
+                     generation_ticket=''):
         arr = self.synth(
             text, instruction=instruction, voice_id=voice_id,
             voice_settings=voice_settings, identity=identity, style=style,
-            prompt_policy_version=prompt_policy_version)
+            prompt_policy_version=prompt_policy_version,
+            generation_ticket=generation_ticket)
         if arr is not None and len(arr):
             yield arr
 

@@ -290,7 +290,7 @@ class CloudEngine:
     # ---- 单次合成 ----
     def synth(self, text, instruction=None, voice_id=None, output_format='wav',
               voice_settings=None, identity='', style='',
-              prompt_policy_version='p2'):
+              prompt_policy_version='p2', generation_ticket=''):
         if not voice_id:
             raise ValueError('云端合成需要 voice_id')
         if voice_settings is None:
@@ -306,13 +306,14 @@ class CloudEngine:
     # ---- 多句合成：逐句请求，保持同一音色 ----
     def synth_chunked(self, text, instruction=None, voice_id=None,
                       voice_settings=None, max_chars=1000, identity='', style='',
-                      prompt_policy_version='p2'):
+                      prompt_policy_version='p2', generation_ticket=''):
         chunks = split_tts_chunks(text, max_chars=max_chars)
         if len(chunks) <= 1:
             return self.synth(
                 text, instruction=instruction, voice_id=voice_id,
                 voice_settings=voice_settings, identity=identity, style=style,
-                prompt_policy_version=prompt_policy_version)
+                prompt_policy_version=prompt_policy_version,
+                generation_ticket=generation_ticket)
         parts = []
         pause = np.zeros(int(self.sr * CHUNK_PAUSE_SECONDS), dtype=np.float32)
         context = text if len(text) <= 180 else (text[:90] + '……' + text[-90:])
@@ -326,7 +327,8 @@ class CloudEngine:
             arr = self.synth(
                 chunk, instruction=chunk_instr, voice_id=voice_id,
                 voice_settings=voice_settings, identity=identity, style=style,
-                prompt_policy_version=prompt_policy_version)
+                prompt_policy_version=prompt_policy_version,
+                generation_ticket=generation_ticket)
             if arr is None or len(arr) == 0:
                 raise RuntimeError('分段合成第 %d/%d 段返回空音频'
                                    % (i + 1, len(chunks)))
@@ -340,7 +342,7 @@ class CloudEngine:
     # ---- 流式合成（yield PCM 片段） ----
     def synth_stream(self, text, instruction=None, voice_id=None,
                      voice_settings=None, identity='', style='',
-                     prompt_policy_version='p2'):
+                     prompt_policy_version='p2', generation_ticket=''):
         if not voice_id:
             raise ValueError('云端合成需要 voice_id')
         if voice_settings is None:

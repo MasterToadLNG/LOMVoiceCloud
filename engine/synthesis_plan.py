@@ -32,3 +32,10 @@ class SynthesisPlan:
     platform_cache_bytes: int = 0
     platform_cache_duration: float = 0.0
     script_variant: str = 'zh-Hans'
+    generation_ticket: str = ''
+    content_scope: str = 'official'
+    charge_policy: str = 'platform'
+    cache_scope: str = 'official_shared'
+    credit_cost: float = 0.0
+    prefetch_allowed: bool = True
+    generation_allowed: bool = True
