@@ -286,6 +286,16 @@ def resolved_scene_context(script, line_index):
     return value, index
 
 
+def plan_credit_source(plan, user_voice=False):
+    """Describe whether a render event was platform, MOD credits or user."""
+    if user_voice:
+        return 'user'
+    return (
+        'mod'
+        if str(getattr(plan, 'content_scope', '') or '') == 'mod'
+        else 'platform')
+
+
 def branch_prefetch_job(row, seq, obj, generation):
     """Normalize one server branch head into a prefetch job or ``None``."""
     if not isinstance(row, dict):
@@ -327,6 +337,30 @@ def branch_prefetch_job(row, seq, obj, generation):
         art_id,
         generation,
         0,
+    )
+
+
+def battle_prefetch_job(row, seq, speaker, text, oid, voice_id,
+                        prev_speaker='', prev_text='', generation=0, attempt=0):
+    """Build a battle prefetch job using the worker's 13-field contract."""
+    try:
+        line_index = int(row.get('seq'))
+    except (AttributeError, TypeError, ValueError):
+        line_index = -1
+    return (
+        seq,
+        '__battle__',
+        line_index,
+        str(speaker or ''),
+        str(text or ''),
+        str(oid or ''),
+        str(voice_id or ''),
+        '',
+        str(prev_speaker or ''),
+        str(prev_text or ''),
+        '',
+        generation,
+        attempt,
     )
 
 
@@ -435,6 +469,37 @@ def prefetch_transition_action(changed_scene, rewound, branch_jump):
     if changed_scene or rewound:
         return 'clear'
     return 'prune'
+
+
+def compatible_planned_cached(bank, plan, validate):
+    """Find an official remote-plan cache entry, including context aliases."""
+    hit = bank.get_key(plan.cache_key)
+    if validate(hit):
+        return hit
+    if str(getattr(plan, 'content_scope', '') or '') != 'official':
+        return None
+    primary_key = cache_resolver.make_key(
+        plan.cache_identity,
+        plan.voice_id,
+        plan.lookup_text,
+        plan.style,
+        generation_tag=plan.generation_tag,
+    )
+    if plan.cache_key != primary_key:
+        return None
+    for identity in cache_resolver.compatible_identities(
+            plan.cache_identity):
+        compatible_key = cache_resolver.make_key(
+            identity,
+            plan.voice_id,
+            plan.lookup_text,
+            plan.style,
+            generation_tag=plan.generation_tag,
+        )
+        compatible = bank.get_key(compatible_key)
+        if validate(compatible):
+            return compatible
+    return None
 
 
 def unique_scene_spots_for_role(spots, role_id, catalog, learned_art_to_oid):
@@ -902,8 +967,11 @@ def main():
 
     def find_planned_cached(plan, speaker, allow_aliases=True):
         if getattr(plan, 'remote', False):
-            hit = bank.get_key(plan.cache_key)
-            return hit if planned_record_ok(hit, plan, speaker) else None
+            return compatible_planned_cached(
+                bank,
+                plan,
+                lambda hit: planned_record_ok(hit, plan, speaker),
+            )
         return find_cached(
             speaker, plan.lookup_text, plan.style, plan.oid,
             allow_aliases=allow_aliases,
@@ -1388,7 +1456,7 @@ def main():
                     face=branch_face,
                     billable_units=0,
                     credits=0,
-                    credit_source='platform',
+                    credit_source=plan_credit_source(plan_tmp),
                     cache_origin='',
                     cache_location='memory',
                     cache_path='branch-plan',
@@ -1730,7 +1798,8 @@ def main():
                 generation_tag=tag_pf,
                 billable_units=usage['units'],
                 credits=usage['credits'],
-                credit_source=('user' if is_user_voice else 'platform'),
+                credit_source=plan_credit_source(
+                    plan, user_voice=is_user_voice),
                 prompt_features=list(plan.features),
                 prompt_components=[
                     {'kind': c.kind, 'text': c.text}
@@ -2121,7 +2190,7 @@ def main():
                         face=branch_face,
                         billable_units=0,
                         credits=0,
-                        credit_source='platform',
+                        credit_source=plan_credit_source(plan_tmp),
                         cache_origin='',
                         cache_location='memory',
                         cache_path='branch-plan',
@@ -2908,7 +2977,8 @@ def main():
                             info_oid.get('cloud_slot') or '', ''),
                         generation_tag=meta.get('generation_tag') or gen_tag,
                         billable_units=0, credits=0,
-                        credit_source=('user' if user_cache_hit else 'platform'),
+                        credit_source=plan_credit_source(
+                            plan, user_voice=user_cache_hit),
                         emotion=emo, intensity=inten, face=face,
                         profile_source=profile_source(oid),
                         portrait_match=voice_match
@@ -3175,8 +3245,8 @@ def main():
                         voice_name=slot_names.get(
                             info_oid.get('cloud_slot') or '', ''),
                         generation_tag=gen_tag, billable_units=0, credits=0,
-                        credit_source=(
-                            'user' if is_user_voice else 'platform'),
+                        credit_source=plan_credit_source(
+                            plan, user_voice=is_user_voice),
                         cache_origin=(
                             'user' if is_user_voice else 'cloud'),
                         cache_location='memory',
@@ -3281,8 +3351,8 @@ def main():
                                    generation_tag=gen_tag,
                                    billable_units=usage['units'],
                                    credits=usage['credits'],
-                                   credit_source=(
-                                       'user' if is_user_voice else 'platform'),
+                                    credit_source=plan_credit_source(
+                                        plan, user_voice=is_user_voice),
                                    prompt_features=list(plan.features),
                                    prompt_components=[
                                        {'kind': c.kind, 'text': c.text}
@@ -4176,12 +4246,19 @@ def main():
                                 continue
                             if find_planned_cached(b_plan, b_disp):
                                 continue
-                            enqueue_prefetch(
-                                (state['seq'], '__battle__', b_disp, btxt,
-                                 b_oid, b_vid, '',
-                                 state.get('last_event_speaker', ''),
-                                 state.get('last_event_text', ''), '',
-                                 state['pf_generation'], 0))
+                            battle_job = battle_prefetch_job(
+                                bo,
+                                state['seq'],
+                                b_disp,
+                                btxt,
+                                b_oid,
+                                b_vid,
+                                prev_speaker=state.get(
+                                    'last_event_speaker', ''),
+                                prev_text=state.get(
+                                    'last_event_text', ''),
+                                generation=state['pf_generation'])
+                            enqueue_prefetch(battle_job)
                             print('  [战斗预排] %s %s' % (b_disp or '旁白', btxt[:14]), flush=True)
                 except Exception:
                     pass
