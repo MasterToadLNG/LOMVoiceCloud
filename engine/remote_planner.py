@@ -62,7 +62,7 @@ class RemotePlanner:
               prev_spk='', prev_text='', free_player_desc=False,
               speech_text_source=None, lookup_text=None,
               inner_thought=False, large_text=False, small_text=False,
-              resolved_script='', resolved_index=-1):
+              resolved_script='', resolved_index=-1, purpose='realtime'):
         speech_source = (
             text if speech_text_source is None else speech_text_source)
         source_script_variant = text_normalizer.script_variant(speech_source)
@@ -82,6 +82,7 @@ class RemotePlanner:
             'resolved_script': str(resolved_script or ''),
             'resolved_index': (
                 -1 if resolved_index is None else int(resolved_index)),
+            'purpose': str(purpose or 'realtime'),
             'speech_text_source': speech_text_source,
             'lookup_text': lookup_text,
             'script_variant': source_script_variant,
@@ -159,6 +160,16 @@ class RemotePlanner:
             platform_cache_duration=float(
                 platform_cache.get('duration') or 0.0),
             script_variant=text_normalizer.ZH_HANS,
+            generation_ticket=str(data.get('generation_ticket') or ''),
+            content_scope=str(data.get('content_scope') or 'official'),
+            charge_policy=str(data.get('charge_policy') or 'platform'),
+            cache_scope=str(
+                data.get('cache_scope') or 'official_shared'),
+            credit_cost=float(data.get('credit_cost') or 0.0),
+            prefetch_allowed=bool(
+                data.get('prefetch_allowed', True)),
+            generation_allowed=bool(
+                data.get('generation_allowed', True)),
         )
 
     def prefetch_plan(self, payload):

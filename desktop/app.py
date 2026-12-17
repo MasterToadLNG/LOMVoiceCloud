@@ -377,6 +377,7 @@ class VoiceApp:
             value='兼容矩阵：等待选择游戏目录')
         self.status_var = self._ui_var(value='未连接')
         self.validity_var = self._ui_var(value='邀请码有效期：未验证')
+        self.mod_credit_var = self._ui_var(value='MOD 积分：未验证')
         self.cache_status_var = self._ui_var(
             value=cache_status_text('', self._cache_counts))
         self.maintenance_var = self._ui_var(value='维护观测：尚未读取')
@@ -712,6 +713,9 @@ class VoiceApp:
         ttk.Label(
             status, textvariable=self.validity_var,
             style='CardMuted.TLabel').pack(anchor='w', pady=(3, 0))
+        ttk.Label(
+            status, textvariable=self.mod_credit_var,
+            style='CardMuted.TLabel').pack(anchor='w')
         ttk.Label(
             status, textvariable=self.update_var,
             style='CardMuted.TLabel').pack(anchor='w')
@@ -2144,6 +2148,10 @@ class VoiceApp:
         plan_name = str(usage.get('plan_name') or '体验券')
         self.validity_var.set(format_invite_validity(
             usage.get('invite_expires_at') or 0))
+        mod_var = getattr(self, 'mod_credit_var', None)
+        if mod_var is not None and usage.get('mod_credits_balance') is not None:
+            mod_var.set('MOD 积分：%.2f' % float(
+                usage.get('mod_credits_balance') or 0.0))
         log_invite_usage(dict(usage, plan_name=plan_name))
 
     def _ui_status(self, text):

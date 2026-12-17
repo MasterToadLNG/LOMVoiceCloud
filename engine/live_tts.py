@@ -1328,8 +1328,12 @@ def main():
                 large_text=bool(
                     (state.get('text_flags') or {}).get(
                         (target_script, target_index), {}).get(
-                            'large_text')))
-            if plan_tmp is None:
+                            'large_text')),
+                resolved_script=target_script,
+                resolved_index=target_index,
+                purpose='prefetch')
+            if plan_tmp is None or not getattr(
+                    plan_tmp, 'prefetch_allowed', True):
                 if selection_meta:
                     pf_metrics.record_selection_skipped('no_plan')
                 continue
@@ -1460,8 +1464,11 @@ def main():
             prev_spk=prev_spk, prev_text=prev_text,
             free_player_desc=free_player_desc,
             small_text=bool(text_flags.get('small_text')),
-            large_text=bool(text_flags.get('large_text')))
-        if plan is None:
+            large_text=bool(text_flags.get('large_text')),
+            resolved_script=script,
+            resolved_index=line_idx,
+            purpose='prefetch')
+        if plan is None or not getattr(plan, 'prefetch_allowed', True):
             return
         spec, ins, speech_text = plan.spec, plan.instruction, plan.speech_text
         vid = plan.voice_id
@@ -1523,7 +1530,8 @@ def main():
                         speech_text, instruction=ins or None, voice_id=vid,
                         voice_settings=settings_pf,
                         identity=plan.cache_identity, style=style_pf,
-                        prompt_policy_version=plan.prompt_policy_version)
+                        prompt_policy_version=plan.prompt_policy_version,
+                        generation_ticket=plan.generation_ticket)
                     gateway_cache_status = getattr(
                         eng, 'last_cache_status', '')
             except Exception as e:
@@ -1586,7 +1594,8 @@ def main():
                 '预读#%d' % line_idx, prefetch_slots,
                 expected_gender=info.get('gender') or '',
                 cache_identity=plan.cache_identity,
-                prompt_policy_version=plan.prompt_policy_version)
+                prompt_policy_version=plan.prompt_policy_version,
+                generation_ticket=plan.generation_ticket)
         if arr is None:
             pf_metrics.record_failed()
             finish_selection_meta(job, 'failed')
@@ -1993,8 +2002,12 @@ def main():
                         (script, j), {}).get('small_text')),
                 large_text=bool(
                     (state.get('text_flags') or {}).get(
-                        (script, j), {}).get('large_text')))
-            if plan_tmp is None:
+                        (script, j), {}).get('large_text')),
+                resolved_script=script,
+                resolved_index=j,
+                purpose='prefetch')
+            if plan_tmp is None or not getattr(
+                    plan_tmp, 'prefetch_allowed', True):
                 prev_spk, prev_text = spk_ev, t
                 continue
             if find_planned_cached(
@@ -2074,8 +2087,12 @@ def main():
                     large_text=bool(
                         (state.get('text_flags') or {}).get(
                             (target_script, target_index), {}).get(
-                                'large_text')))
-                if plan_tmp is None:
+                                'large_text')),
+                    resolved_script=target_script,
+                    resolved_index=target_index,
+                    purpose='prefetch')
+                if plan_tmp is None or not getattr(
+                        plan_tmp, 'prefetch_allowed', True):
                     continue
                 if find_planned_cached(
                         plan_tmp, branch_spk, allow_aliases=True):
@@ -2264,8 +2281,10 @@ def main():
                 free_player_desc=True,
                 small_text=audio_effects.has_small_text_tag(next_text),
                 large_text=audio_effects.has_large_text_tag(next_text),
+                purpose='prefetch',
             )
-            if plan_tmp is None or find_planned_cached(
+            if plan_tmp is None or not getattr(
+                    plan_tmp, 'prefetch_allowed', True) or find_planned_cached(
                     plan_tmp, '', allow_aliases=False):
                 prev_text = next_text
                 continue
@@ -2454,6 +2473,17 @@ def main():
                 plan.prompt_policy_version or 'p2'),
             'cache_identity': str(plan.cache_identity or ''),
             'cache_key': str(plan.cache_key or ''),
+            'generation_ticket': str(
+                getattr(plan, 'generation_ticket', '') or ''),
+            'content_scope': str(
+                getattr(plan, 'content_scope', 'official') or 'official'),
+            'charge_policy': str(
+                getattr(plan, 'charge_policy', 'platform') or 'platform'),
+            'cache_scope': str(
+                getattr(plan, 'cache_scope', 'official_shared')
+                or 'official_shared'),
+            'credit_cost': float(
+                getattr(plan, 'credit_cost', 0.0) or 0.0),
             'performance_mode': str(plan.performance_mode or ''),
             'features': list(plan.features or ()),
             'components': [
@@ -2515,7 +2545,8 @@ def main():
 
     def stabilize_voice(arr, text, instruction, vid, settings_oid,
                         label, slot, expected_gender='', cache_identity='',
-                        prompt_policy_version='p2'):
+                        prompt_policy_version='p2',
+                        generation_ticket=''):
         def inspect_voice(candidate):
             probe = audio_quality.voice_shift_info(
                 candidate, eng.sr, text, expected_gender=expected_gender)
@@ -2581,7 +2612,8 @@ def main():
                         text, instruction=retry_instruction, voice_id=vid,
                         voice_settings=voice_settings_for(settings_oid),
                         identity=cache_identity or settings_oid,
-                        prompt_policy_version=prompt_policy_version)
+                        prompt_policy_version=prompt_policy_version,
+                        generation_ticket=generation_ticket)
             except Exception as e:
                 history_id = eng.history_item_id_from_error(e)
                 if history_id:
@@ -2934,7 +2966,8 @@ def main():
                                 speech_text, instruction=ins or None, voice_id=vid,
                                 voice_settings=settings,
                                 identity=plan.cache_identity, style=style,
-                                prompt_policy_version=plan.prompt_policy_version)
+                                prompt_policy_version=plan.prompt_policy_version,
+                                generation_ticket=plan.generation_ticket)
                             if arr is not None and len(arr):
                                 chunks = [arr]
                         else:
@@ -2942,7 +2975,8 @@ def main():
                                     speech_text, instruction=ins or None, voice_id=vid,
                                     voice_settings=settings,
                                     identity=plan.cache_identity, style=style,
-                                    prompt_policy_version=plan.prompt_policy_version):
+                                    prompt_policy_version=plan.prompt_policy_version,
+                                    generation_ticket=plan.generation_ticket):
                                 if cancel.is_set():
                                     break
                                 chunks.append(piece)
@@ -3007,7 +3041,8 @@ def main():
                     '实时 ' + cleaned[:12], realtime_slots,
                     expected_gender=info_oid.get('gender') or '',
                     cache_identity=plan.cache_identity,
-                    prompt_policy_version=plan.prompt_policy_version)
+                    prompt_policy_version=plan.prompt_policy_version,
+                    generation_ticket=plan.generation_ticket)
             if arr is None:
                 if claim_owner:
                     finish_generation(claim, error=RuntimeError('voice stabilization failed'))
@@ -3276,7 +3311,9 @@ def main():
                             identity=snapshot.get('cache_identity') or '',
                             style=snapshot.get('style') or '',
                             prompt_policy_version=(
-                                snapshot.get('prompt_policy_version') or 'p2'))
+                                snapshot.get('prompt_policy_version') or 'p2'),
+                            generation_ticket=(
+                                snapshot.get('generation_ticket') or ''))
                     else:
                         pieces = []
                         for piece in eng.synth_stream(
@@ -3288,7 +3325,9 @@ def main():
                                 style=snapshot.get('style') or '',
                                 prompt_policy_version=(
                                     snapshot.get('prompt_policy_version')
-                                    or 'p2')):
+                                    or 'p2'),
+                                generation_ticket=(
+                                    snapshot.get('generation_ticket') or '')):
                             pieces.append(piece)
                         arr = np.concatenate(pieces) if pieces else None
                 if arr is None or not len(arr):
@@ -4097,8 +4136,10 @@ def main():
                                 small_text=audio_effects.has_small_text_tag(
                                     btxt),
                                 large_text=audio_effects.has_large_text_tag(
-                                    btxt))
-                            if b_plan is None:
+                                    btxt),
+                                purpose='prefetch')
+                            if b_plan is None or not getattr(
+                                    b_plan, 'prefetch_allowed', True):
                                 continue
                             if find_planned_cached(b_plan, b_disp):
                                 continue
