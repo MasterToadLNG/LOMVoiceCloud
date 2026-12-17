@@ -24,7 +24,7 @@
     dur       时长
     billable_units  按语法计费规则计算的字符单位
     credits   按 10 units = 1 credit 估算的积分消耗
-    credit_source  credits 对应的是 platform（网关）还是 user（个人 Breeze）
+    credit_source  platform（官方网关）、mod（MOD credits）或 user（个人 Breeze）
     emotion/intensity/face  当前情绪、强度和立绘
     cache_origin/cache_location/cache_path  音频最初来源、本次读取位置和请求路径
     gateway_cache_status  网关返回的 X-Cache-Status（hit/miss/not-requested）

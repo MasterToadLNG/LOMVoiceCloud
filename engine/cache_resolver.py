@@ -49,6 +49,31 @@ def owner_for(art_id='', oid=''):
     return base + ('|persona:' + tag if tag else '')
 
 
+def compatible_identities(identity):
+    """Return safe art/oid aliases for context-free official lines."""
+    value = str(identity or '').strip()
+    if (not value
+            or '|provider:user' in value
+            or '|scope:mod' in value
+            or '|portrait_override:' in value):
+        return ()
+    prefix = ''
+    if value.startswith('oid:'):
+        prefix = 'oid:'
+    elif value.startswith('art:'):
+        prefix = 'art:'
+    if not prefix:
+        return ()
+    token, separator, suffix = value[len(prefix):].partition('|')
+    token = token.strip()
+    if not token:
+        return ()
+    alternate = ('art:' if prefix == 'oid:' else 'oid:') + token
+    if separator:
+        alternate += separator + suffix
+    return (alternate,)
+
+
 SHORT_STYLE_TAG = 'S1:short'
 
 
