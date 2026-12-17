@@ -50,6 +50,12 @@ HUOXIA_GATEWAY_INVITE_CODE=<单独发放的邀请码>
   和原始游戏日志；仍请通过私密安全报告发送。
 - 发现安全问题请使用 GitHub 私密安全报告入口，不要公开 Issue 中提交敏感信息。
 
+## 支持作者
+
+如果喜欢本项目，可以通过爱发电支持后续维护：
+
+[爱发电：支持作者](https://ifdian.net/a/mastertoadlng)
+
 ## 许可证
 
 项目自有代码采用 MIT License，版权持有人为“老南瓜”。
