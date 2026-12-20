@@ -54,12 +54,13 @@ messagebox = localization.LocalizedMessageBox(
 BREEZE_INVITE_URL = 'https://breezeblue.ai/zh?code=JLANPM'
 STEAM_GAME_APP_ID = '1859910'
 USER_VOICE_GUIDE = (
-    '填写自己的 Breeze API Key，扫描同名个人音色后启用，'
+    '填写自己的 Breeze 开发者 API Key（以 brz_ 开头），扫描同名个人音色后启用，'
     '使用个人账号积分；Key 仅保存在本机，不上传平台网关。\n\n'
     '创建规则：在 Breeze 用“语音设计”或“声音克隆”创建并保存个人音色。'
     '想替换哪个角色，就将音色命名为该角色的标准中文名；'
     '只忽略空格、全半角和大小写，不要添加前后缀。'
-    '保存后创建 API Key，在本页填写并点击“扫描同名音色”；'
+    '保存后到开发者页面创建 API Key，在本页填写并点击“扫描同名音色”；'
+    '这里不是填写邀请码、登录密码或账号 Token。'
     '配音运行中需重启后生效。同名个人音色重复时会跳过。\n\n'
     '个人音色只替换对应角色，不影响共用其他声线的角色。')
 
@@ -791,7 +792,7 @@ class VoiceApp:
         key_row = ttk.Frame(user_voice_frame, style='Card.TFrame')
         key_row.pack(fill='x', pady=(8, 0))
         ttk.Label(
-            key_row, text='Breeze API Key',
+            key_row, text='开发者 API Key（brz_…）',
             style='Card.TLabel').pack(side='left')
         ttk.Entry(
             key_row, textvariable=self.user_key_var, show='*').pack(
@@ -1568,7 +1569,11 @@ class VoiceApp:
         }
         entered_key = self.user_key_var.get().strip()
         if entered_key:
-            user_voice.save_api_key(entered_key)
+            try:
+                user_voice.save_api_key(entered_key)
+            except ValueError as exc:
+                messagebox.showerror('Breeze Key 无效', str(exc)[:300])
+                return False
             self.user_key_var.set('')
             self._refresh_user_voice_status()
         game = self.game_var.get().strip()
@@ -1577,6 +1582,7 @@ class VoiceApp:
         runtime_paths.save_config(values)
         self.status_var.set('配置已保存')
         self._append_log('[UI] 配置已保存到 %s' % runtime_paths.config_path())
+        return True
 
     def _refresh_user_voice_status(self):
         key = user_voice.load_api_key()
@@ -1585,10 +1591,26 @@ class VoiceApp:
         ambiguous = state.get('ambiguous_matches') or {}
         if not key:
             self.user_voice_status_var.set('个人音色库：未配置 Breeze Key')
-        elif matches or ambiguous:
+            return
+        try:
+            user_voice.validate_api_key(key)
+        except ValueError:
+            self.user_voice_status_var.set(
+                '个人音色库：Key 格式不正确，请重新填写开发者 API Key')
+            return
+        if matches or ambiguous:
             self.user_voice_status_var.set(
                 '个人音色库：已匹配 %d 个角色，跳过 %d 个同名冲突'
                 % (len(matches), len(ambiguous)))
+        elif state.get('scanned_at'):
+            count = int(state.get('personal_voice_count') or 0)
+            if count <= 0:
+                self.user_voice_status_var.set(
+                    '个人音色库：已扫描，该 Breeze 账号没有个人音色')
+            else:
+                self.user_voice_status_var.set(
+                    '个人音色库：已扫描 %d 个，但没有与角色标准名精确匹配'
+                    % count)
         else:
             self.user_voice_status_var.set(
                 '个人音色库：Key 已保存，请扫描同名音色')
@@ -1604,14 +1626,16 @@ class VoiceApp:
 
     def _scan_user_voices(self):
         entered_key = self.user_key_var.get().strip()
-        if entered_key:
-            user_voice.save_api_key(entered_key)
-            self.user_key_var.set('')
-        key = user_voice.load_api_key()
-        if not key:
+        try:
+            if entered_key:
+                user_voice.save_api_key(entered_key)
+                self.user_key_var.set('')
+            key = user_voice.validate_api_key(
+                user_voice.load_api_key())
+        except ValueError as exc:
             messagebox.showerror(
-                '缺少 Breeze Key',
-                '请先填写你自己的 Breeze API Key。')
+                'Breeze Key 无效',
+                str(exc)[:300])
             return
         self.scan_user_voice_button.configure(state='disabled')
         self.user_voice_status_var.set('个人音色库：正在扫描...')
@@ -1634,7 +1658,9 @@ class VoiceApp:
             state = user_voice.discover_personal_voices(obj, key)
             user_voice.save_state(state)
             matches = state.get('matches') or {}
-            runtime_paths.save_config({'use_user_voice': True})
+            runtime_paths.save_config({
+                'use_user_voice': bool(matches),
+            })
             self.root.after(
                 0, lambda: self._scan_user_voice_done(
                     len(matches), state.get('personal_voice_count', 0),
@@ -1647,12 +1673,29 @@ class VoiceApp:
     def _scan_user_voice_done(
             self, match_count, voice_count, ambiguous_count):
         self.scan_user_voice_button.configure(state='normal')
-        self.use_user_voice_var.set(True)
+        self.use_user_voice_var.set(match_count > 0)
         self._refresh_user_voice_status()
         self.log_queue.put(
             '[用户音色] 扫描完成：个人音色 %d 个，唯一匹配角色 %d 个，'
             '同名冲突跳过 %d 个'
             % (voice_count, match_count, ambiguous_count))
+        if match_count == 0:
+            if voice_count <= 0:
+                message = (
+                    '当前 Breeze 账号没有个人音色。请先创建并保存个人音色，'
+                    '再回到这里扫描。')
+            elif ambiguous_count > 0:
+                message = (
+                    '扫描到 %d 个个人音色，但没有唯一匹配到角色名。'
+                    '请检查音色是否使用了完全相同的角色标准中文名，'
+                    '并处理同名的重复音色。' % voice_count)
+            else:
+                message = (
+                    '扫描到 %d 个个人音色，但没有与角色标准中文名精确匹配。'
+                    '音色名称不能带前后缀，例如应命名为“赵活”而不是'
+                    '“赵活-新版”。' % voice_count)
+            self.user_voice_status_var.set(message[:80])
+            messagebox.showwarning('没有匹配到个人声线', message)
         if self.process is not None and self.process.poll() is None:
             self.user_voice_status_var.set(
                 '个人音色库：已扫描 %d 个同名角色（配音进程重启后生效）'
@@ -1921,7 +1964,8 @@ class VoiceApp:
         if self.process is not None and self.process.poll() is None:
             messagebox.showinfo('提示', '配音已经启动。')
             return
-        self._save()
+        if not self._save():
+            return
         self.status_var.set('正在测试连接...')
         threading.Thread(target=self._test_worker, daemon=True).start()
 
@@ -2174,7 +2218,8 @@ class VoiceApp:
             return
         if not self._ensure_plugin_installed():
             return
-        self._save()
+        if not self._save():
+            return
         invite_code = self.invite_var.get().strip()
         if not self.gateway_var.get().strip():
             messagebox.showerror(
