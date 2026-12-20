@@ -20,6 +20,42 @@ CREDENTIALS_FILE = runtime_paths.runtime_file('user_voice_credentials.json')
 STATE_FILE = runtime_paths.runtime_file('user_voice_state.json')
 
 
+class UserVoiceAuthError(ValueError):
+    """User-facing Breeze authentication or ownership failure."""
+
+
+def normalize_api_key(api_key):
+    value = str(api_key or '').strip()
+    def strip_quotes(text):
+        while (len(text) >= 2 and text[0] == text[-1]
+               and text[0] in "'\"`"):
+            text = text[1:-1].strip()
+        return text
+
+    value = strip_quotes(value)
+    lowered = value.lower()
+    for prefix in ('authorization:', 'xi-api-key:'):
+        if lowered.startswith(prefix):
+            value = value[len(prefix):].strip()
+            value = strip_quotes(value)
+            lowered = value.lower()
+    if lowered.startswith('bearer '):
+        value = value[7:].strip()
+        value = strip_quotes(value)
+    return re.sub(r'\s+', '', value)
+
+
+def validate_api_key(api_key):
+    value = normalize_api_key(api_key)
+    if not value:
+        raise ValueError('Breeze 开发者 API Key 不能为空')
+    if not value.startswith('brz_') or len(value) < 16:
+        raise ValueError(
+            'Breeze API Key 格式不正确。请填写开发者 API Key'
+            '（以 brz_ 开头），不要填写邀请码、登录密码或账号 Token。')
+    return value
+
+
 def protect_secret(secret):
     return secret_store.protect_secret(secret)
 
@@ -29,7 +65,8 @@ def unprotect_secret(value):
 
 
 def save_api_key(api_key):
-    value = str(api_key or '').strip()
+    raw = str(api_key or '').strip()
+    value = validate_api_key(raw) if raw else ''
     path = Path(CREDENTIALS_FILE)
     path.parent.mkdir(parents=True, exist_ok=True)
     if value:
@@ -46,7 +83,8 @@ def save_api_key(api_key):
 def load_api_key():
     try:
         data = json.loads(Path(CREDENTIALS_FILE).read_text(encoding='utf-8'))
-        return unprotect_secret(data.get('protected_api_key'))
+        return normalize_api_key(
+            unprotect_secret(data.get('protected_api_key')))
     except Exception:
         return ''
 
@@ -74,7 +112,9 @@ def save_state(state):
 
 
 def account_fingerprint(api_key):
-    raw = ('user-breeze:' + str(api_key or '')).encode('utf-8')
+    raw = (
+        'user-breeze:' + normalize_api_key(api_key)
+    ).encode('utf-8')
     return hashlib.sha256(raw).hexdigest()[:20]
 
 
@@ -98,8 +138,7 @@ def _role_names(info):
 def discover_personal_voices(obj_map, api_key, client_factory=None,
                              page_size=100):
     """Return exact personal-voice name matches for known roles."""
-    if not api_key:
-        raise ValueError('Breeze API Key 不能为空')
+    api_key = validate_api_key(api_key)
     if client_factory is None:
         from breeze_blue import BreezeBlue
         client = BreezeBlue(api_key=api_key, timeout=20)
@@ -108,12 +147,28 @@ def discover_personal_voices(obj_map, api_key, client_factory=None,
 
     voices = []
     token = ''
+    seen_tokens = set()
     while True:
-        result = client.voices.search(
-            voice_type='personal',
-            page_size=page_size,
-            next_page_token=token or None,
-        )
+        try:
+            result = client.voices.search(
+                voice_type='personal',
+                page_size=page_size,
+                next_page_token=token or None,
+            )
+        except Exception as exc:
+            status = int(getattr(exc, 'status_code', 0) or 0)
+            code = str(getattr(exc, 'code', '') or '').upper()
+            name = type(exc).__name__
+            if status == 401 or code.startswith('AUTH_') or \
+                    name == 'AuthenticationError':
+                raise UserVoiceAuthError(
+                    'Breeze 鉴权失败：请确认填写的是有效的开发者 API Key'
+                    '（以 brz_ 开头），且该 Key 未被撤销或停用。') from exc
+            if status == 403 or name == 'ForbiddenError':
+                raise UserVoiceAuthError(
+                    'Breeze 拒绝访问个人音色：请确认 API Key 属于保存这些'
+                    '音色的同一账号，且该 Key 未被停用。') from exc
+            raise
         if not isinstance(result, dict):
             break
         voices.extend(result.get('voices') or [])
@@ -122,6 +177,9 @@ def discover_personal_voices(obj_map, api_key, client_factory=None,
             or result.get('nextPageToken') or '')
         if not token:
             break
+        if token in seen_tokens:
+            break
+        seen_tokens.add(token)
 
     by_name = {}
     for voice in voices:
