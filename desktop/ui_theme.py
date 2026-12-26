@@ -143,6 +143,26 @@ def apply_ttk_theme(root, theme):
         'CardMuted.TLabel', background=palette['card'],
         foreground=palette['muted'])
     style.configure(
+        'PaidBadge.TLabel', background=palette['card'],
+        foreground=palette['primary'],
+        font=('Microsoft YaHei UI', 9, 'bold'))
+    style.configure(
+        'PaidPrice.TLabel', background=palette['card'],
+        foreground=palette['text'],
+        font=('SimSun', 18, 'bold'))
+    style.configure(
+        'Link.TLabel', background=palette['card'],
+        foreground=palette['link'],
+        font=('Microsoft YaHei UI', 10, 'bold'))
+    style.configure('Notice.TFrame', background=palette['gold'])
+    style.configure(
+        'Notice.TLabel', background=palette['gold'],
+        foreground=palette['gold_text'])
+    style.configure(
+        'NoticeLink.TLabel', background=palette['gold'],
+        foreground=palette['link'],
+        font=('Microsoft YaHei UI', 9, 'bold'))
+    style.configure(
         'Muted.TLabel', background=palette['bg'],
         foreground=palette['muted'])
     style.configure(

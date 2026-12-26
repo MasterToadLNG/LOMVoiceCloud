@@ -39,6 +39,7 @@ import voice_catalog
 import identity_resolver
 import scene_locator
 import scene_fallback
+import scene_identity_rules
 import free_prefetch
 import free_interaction
 import concurrency_policy
@@ -137,17 +138,12 @@ def load_scene_identity_overrides(path=None):
 
 
 def _parse_scene_identity_overrides(data):
-    out = {}
-    for row in data.get('overrides') or []:
-        script = str(row.get('script') or '').strip()
-        try:
-            index = int(row.get('index'))
-        except Exception:
-            continue
-        role_id = str(row.get('role_id') or '').strip()
-        if script and index >= 0 and role_id:
-            out[(script, index)] = dict(row, role_id=role_id, index=index)
-    return out
+    return scene_identity_rules.parse_override_data(data)
+
+
+def scene_identity_override(overrides, script, index, speaker=''):
+    return scene_identity_rules.find_override(
+        overrides, script, index, speaker=speaker)
 
 
 def clean_text(text):
@@ -1980,9 +1976,9 @@ def main():
                                 and str(art2 or '').strip().lower() == 'character')
             learned_spk = (
                 state.get('event_spk_by_text') or {}).get(clean_text(t))
-            scene_override = (
-                state.get('scene_identity_overrides') or {}
-            ).get((script, j))
+            scene_override = scene_identity_override(
+                state.get('scene_identity_overrides') or {},
+                script, j, speaker=spk)
             scene_arts = (state.get('scene_art_to_oid') or {}).get(script) or {}
             local_art_oid = scene_arts.get(art2)
             observed_art_oid = ((state.get('event_art_to_oid') or {}).get(art2))
@@ -4012,9 +4008,10 @@ def main():
                                     in (state.get('thought_spots') or set()))
                                 scene_spk = location.speaker
                                 scene_text = location.text or cleaned2
-                                scene_override = (
-                                    state.get('scene_identity_overrides') or {}
-                                ).get((location.script, location.index))
+                                scene_override = scene_identity_override(
+                                    state.get('scene_identity_overrides') or {},
+                                    location.script, location.index,
+                                    speaker=location.speaker)
                                 if scene_override:
                                     scene_override_oid = scene_override['role_id']
                                     scene_oid = scene_override_oid

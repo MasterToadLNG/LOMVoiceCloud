@@ -65,11 +65,22 @@ class DiagnosticBundleTests(unittest.TestCase):
                 '{"speaker":"赵活","text":"测试台词"}\n',
                 encoding='utf-8')
             (user_data / 'plugin_runtime.json').write_text(
-                '{"version":"0.1.1"}', encoding='utf-8')
+                json.dumps({
+                    'version': '0.1.2',
+                    'hooks': {
+                        'Fungus.SayDialog:Say': 'patched',
+                    },
+                    'hook_ok': 1,
+                    'lomassistant_detected': True,
+                }),
+                encoding='utf-8')
             (user_root / 'bepinex_install_manifest.json').write_text(
                 '{"version":1,"games":{}}', encoding='utf-8')
             (game / 'BepInEx' / 'LogOutput.log').write_text(
                 'BepInEx log', encoding='utf-8')
+            mod_dir = game / 'BepInEx' / 'plugins' / 'LOMAssistant'
+            mod_dir.mkdir(parents=True, exist_ok=True)
+            (mod_dir / 'LOMAssistant.dll').write_bytes(b'fake-mod')
 
             output = root / 'diagnostic.zip'
             diagnostics.export_bundle(
@@ -124,6 +135,26 @@ class DiagnosticBundleTests(unittest.TestCase):
                 self.assertTrue(summary['gateway_host_sha256'])
                 self.assertEqual(summary['app_root'], '<APP_ROOT>')
                 self.assertEqual(summary['game_path'], '<GAME_DIR>')
+                self.assertEqual(
+                    summary['plugin_runtime']['runtime']['hooks'][
+                        'Fungus.SayDialog:Say'],
+                    'patched')
+                self.assertTrue(summary['mod_compatibility'][
+                    'lomassistant_detected'])
+                self.assertIn('maintenance', summary)
+                self.assertEqual(
+                    summary['maintenance']['render']['records'], 1)
+                self.assertIn('compatibility', summary)
+                self.assertEqual(
+                    summary['compatibility']['matrix_version'], 1)
+                self.assertEqual(
+                    summary['bepinex_plugins'][0]['path'],
+                    'LOMAssistant/LOMAssistant.dll')
+                self.assertEqual(
+                    summary['bepinex_plugins'][0]['bytes'], 8)
+                self.assertNotIn(
+                    str(root).encode('utf-8'),
+                    json.dumps(summary).encode('utf-8'))
                 ui_text = archive.read(
                     'ui/ui_visible.log').decode('utf-8')
                 self.assertIn('dialog_lines_omitted=1', ui_text)

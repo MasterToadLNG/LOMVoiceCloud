@@ -34,11 +34,25 @@ class SceneLocation:
 class SceneLocator:
     def __init__(self, by_script=None, by_text=None, by_pfx=None):
         self.by_script = by_script or {}
-        self.by_text = by_text or {}
-        self.by_pfx = by_pfx or {}
+        self.by_text = {}
+        for raw_text, spots in (by_text or {}).items():
+            key = self._lookup_key(raw_text)
+            if key:
+                self.by_text.setdefault(key, []).extend(
+                    list(spots or ()))
+        self.by_pfx = {}
+        for raw_prefix, spots in (by_pfx or {}).items():
+            key = self._lookup_key(raw_prefix)
+            if key:
+                self.by_pfx.setdefault(key, []).extend(
+                    list(spots or ()))
         self._plain_rows_cache = {}
         self._plain_texts_cache = {}
         self._plain_position_cache = {}
+
+    @staticmethod
+    def _lookup_key(text):
+        return str(text or '').replace('妳', '你')
 
     @staticmethod
     def _canonical_text(text):
@@ -157,6 +171,7 @@ class SceneLocator:
         return (rank, key, str(spot.get('s') or ''))
 
     def _spots(self, text):
+        text = self._lookup_key(text)
         exact = self.by_text.get(text) or []
         if exact:
             return exact, True
