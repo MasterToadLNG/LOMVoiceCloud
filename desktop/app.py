@@ -53,6 +53,90 @@ messagebox = localization.LocalizedMessageBox(
 
 BREEZE_INVITE_URL = 'https://breezeblue.ai/zh?code=JLANPM'
 STEAM_GAME_APP_ID = '1859910'
+QQ_FEEDBACK_GROUP = '432210965'
+PAID_PLAN_OFFERS = (
+    {
+        'tier': 'free',
+        'name': '免费档',
+        'price': '¥0',
+        'tag': '默认档位',
+        'audience': '适合先体验官方剧情与基础预读',
+        'features': (
+            '官方原版剧情免费',
+            '后续预读 2–4 句 / 约 12 秒',
+            '1 个分支预读目标',
+            '无月度非原版剧情 MOD credits',
+            '无好友码',
+        ),
+        'button': '',
+        'style': '',
+    },
+    {
+        'tier': 'light',
+        'name': '轻量支持版',
+        'price': '9.9 元/月',
+        'tag': '轻度支持',
+        'audience': '适合日常游玩，希望新配音更快出现',
+        'features': (
+            '分支预读覆盖 ×1.5',
+            '每 1,000 字连续对白，等待时间减少约 25–35 秒',
+            '连续播放流畅度约 +30%',
+            '500 非原版剧情 MOD credits/月',
+            '赠送 1 张好友码/月',
+        ),
+        'button': '获取轻量版',
+        'style': 'Primary.TButton',
+    },
+    {
+        'tier': 'advanced',
+        'name': '进阶支持版',
+        'price': '19.9 元/月',
+        'tag': '更深预读',
+        'audience': '适合重度游玩、常用 MOD 或追求更强预读',
+        'features': (
+            '分支预读覆盖 ×2',
+            '每 1,000 字连续对白，等待时间减少约 40–60 秒',
+            '连续播放流畅度约 +50%',
+            '1,500 非原版剧情 MOD credits/月',
+            '赠送 2 张好友码/月',
+        ),
+        'button': '获取进阶版',
+        'style': 'Gold.TButton',
+    },
+)
+PAID_FEATURE_ROW_HEIGHTS = (20, 38, 20, 38, 20)
+MOD_CREDIT_PACKAGE_OFFERS = (
+    {
+        'id': 'mod_1k',
+        'name': '轻量补充包',
+        'credits': '1,000 MOD credits',
+        'price': '2.7 元',
+        'price_cny': 2.7,
+        'estimate': '约 200 句 MOD 对白',
+        'description': '适合少量补充非原版剧情配音。',
+        'enabled': True,
+    },
+    {
+        'id': 'mod_3k',
+        'name': '常玩补充包',
+        'credits': '3,000 MOD credits',
+        'price': '8.0 元',
+        'price_cny': 8.0,
+        'estimate': '约 600 句 MOD 对白',
+        'description': '适合经常体验剧情 MOD 的玩家。',
+        'enabled': True,
+    },
+    {
+        'id': 'mod_6k',
+        'name': '重度补充包',
+        'credits': '6,000 MOD credits',
+        'price': '16.0 元',
+        'price_cny': 16.0,
+        'estimate': '约 1,200 句 MOD 对白',
+        'description': '适合重度 MOD 游玩和较长自制剧情。',
+        'enabled': True,
+    },
+)
 USER_VOICE_GUIDE = (
     '填写自己的 Breeze 开发者 API Key（以 brz_ 开头），扫描同名个人音色后启用，'
     '使用个人账号积分；Key 仅保存在本机，不上传平台网关。\n\n'
@@ -63,6 +147,105 @@ USER_VOICE_GUIDE = (
     '这里不是填写邀请码、登录密码或账号 Token。'
     '配音运行中需重启后生效。同名个人音色重复时会跳过。\n\n'
     '个人音色只替换对应角色，不影响共用其他声线的角色。')
+
+
+def validate_afdian_purchase_url(url):
+    parsed = urlparse(str(url or '').strip())
+    item_id = (
+        parsed.path[len('/item/'):]
+        if parsed.path.startswith('/item/') else '')
+    valid_item = bool(
+        item_id and '/' not in item_id
+        and all(char.isalnum() or char in '-_' for char in item_id))
+    if (parsed.scheme != 'https'
+            or parsed.hostname not in ('ifdian.net', 'www.ifdian.net')
+            or (parsed.path != '/order/create' and not valid_item)):
+        raise ValueError('爱发电购买链接无效')
+    return parsed.geturl()
+
+
+def request_paid_purchase_link(
+        base, token, tier, verify=True, session=None):
+    tier = str(tier or '').strip().lower()
+    if tier not in ('light', 'advanced'):
+        raise ValueError('未知的付费档位')
+    base = str(base or '').strip().rstrip('/')
+    token = str(token or '').strip()
+    if not base or not token:
+        raise ValueError('支付服务尚未连接')
+    client = session or requests
+    response = client.post(
+        base + '/test/afdian/item-link',
+        headers={'Authorization': 'Bearer ' + token},
+        json={'tier': tier},
+        timeout=15,
+        verify=verify)
+    if response.status_code != 200:
+        detail = ''
+        try:
+            detail = str(response.json().get('detail') or '')
+        except Exception:
+            detail = str(getattr(response, 'text', '') or '')[:100]
+        raise RuntimeError(
+            '创建购买链接失败：HTTP %s %s'
+            % (response.status_code, detail))
+    try:
+        payload = response.json()
+    except Exception as exc:
+        raise RuntimeError('购买链接响应格式无效') from exc
+    if (not isinstance(payload, dict)
+            or str(payload.get('plan_id') or '') != tier):
+        raise RuntimeError('购买链接档位不匹配')
+    url = validate_afdian_purchase_url(payload.get('url'))
+    return {
+        'url': url,
+        'plan_id': tier,
+        'plan_name': str(payload.get('plan_name') or ''),
+        'price_cny': float(payload.get('price_cny') or 0.0),
+    }
+
+
+def request_credit_package_link(
+        base, token, package_id, verify=True, session=None):
+    package_id = str(package_id or '').strip().lower()
+    if not package_id:
+        raise ValueError('MOD 积分加油包编号为空')
+    base = str(base or '').strip().rstrip('/')
+    token = str(token or '').strip()
+    if not base or not token:
+        raise ValueError('支付服务尚未连接')
+    client = session or requests
+    response = client.post(
+        base + '/test/afdian/item-link',
+        headers={'Authorization': 'Bearer ' + token},
+        json={'package_id': package_id},
+        timeout=15,
+        verify=verify)
+    if response.status_code != 200:
+        detail = ''
+        try:
+            detail = str(response.json().get('detail') or '')
+        except Exception:
+            detail = str(getattr(response, 'text', '') or '')[:100]
+        raise RuntimeError(
+            '创建加油包购买链接失败：HTTP %s %s'
+            % (response.status_code, detail))
+    try:
+        payload = response.json()
+    except Exception as exc:
+        raise RuntimeError('加油包购买链接响应格式无效') from exc
+    if (not isinstance(payload, dict)
+            or str(payload.get('package_id') or '') != package_id):
+        raise RuntimeError('加油包购买链接编号不匹配')
+    url = validate_afdian_purchase_url(payload.get('url'))
+    return {
+        'url': url,
+        'package_id': package_id,
+        'plan_name': str(payload.get('plan_name') or ''),
+        'price_cny': float(payload.get('price_cny') or 0.0),
+        'credits': float(payload.get('credits') or 0.0),
+        'product_type': int(payload.get('product_type') or 1),
+    }
 
 
 def format_invite_validity(expires_at, now=None, label='邀请码'):
@@ -335,7 +518,7 @@ class VoiceApp:
         self.maintenance_summary = {}
         self.root.title(self._localize('活侠传云端配音'))
         self.root.geometry('1120x780')
-        self.root.minsize(960, 680)
+        self.root.minsize(960, 750)
 
         product_mode = runtime_paths.product_mode()
         self.product_mode = product_mode
@@ -380,6 +563,9 @@ class VoiceApp:
         self.status_var = self._ui_var(value='未连接')
         self.validity_var = self._ui_var(value='访问状态：未验证')
         self.mod_credit_var = self._ui_var(value='MOD 积分：未验证')
+        self.purchase_status_var = self._ui_var(
+            value='购买后复制爱发电自动回复的激活码，在“接入与运行”页兑换')
+        self.opening_purchase = False
         self.cache_status_var = self._ui_var(
             value=cache_status_text('', self._cache_counts))
         self.maintenance_var = self._ui_var(value='维护观测：尚未读取')
@@ -601,8 +787,11 @@ class VoiceApp:
         connection_page = ttk.Frame(self.notebook, padding=8)
         user_voice_page = ttk.Frame(self.notebook, padding=8)
         log_page = ttk.Frame(self.notebook, padding=8)
+        paid_page = ttk.Frame(self.notebook, padding=12)
         about_page = ttk.Frame(self.notebook, padding=14)
         self.log_page = log_page
+        self.paid_page = paid_page
+        self.purchase_buttons = {}
 
         connection_page.columnconfigure(0, weight=5)
         connection_page.columnconfigure(1, weight=4)
@@ -632,7 +821,9 @@ class VoiceApp:
                 style='CardMuted.TLabel').pack(anchor='w')
             form_row += 1
 
-        ttk.Label(form, text='邀请码（可选）', style='Card.TLabel').grid(
+        ttk.Label(
+            form, text='邀请码 / 激活码（可选）',
+            style='Card.TLabel').grid(
             row=form_row, column=0, sticky='w', padx=(0, 8), pady=4)
         ttk.Entry(form, textvariable=self.invite_var, show='*').grid(
             row=form_row, column=1, sticky='ew', pady=4)
@@ -841,6 +1032,20 @@ class VoiceApp:
             command=self._export_diagnostics)
         self.diagnostic_button.pack(side='right', padx=(0, 6))
 
+        feedback_bar = ttk.Frame(
+            log_page, style='Notice.TFrame', padding=(10, 7))
+        feedback_bar.pack(fill='x', pady=(0, 6))
+        ttk.Label(
+            feedback_bar, text='需要反馈或协助？',
+            style='Notice.TLabel').pack(side='left')
+        self.log_qq_link = ttk.Label(
+            feedback_bar,
+            text='QQ群 432210965（点击复制群号）',
+            cursor='hand2', style='NoticeLink.TLabel')
+        self.log_qq_link.pack(side='left', padx=(7, 0))
+        self.log_qq_link.bind(
+            '<Button-1>', lambda _event: self._copy_qq_group())
+
         maintenance_row = ttk.Frame(log_page)
         maintenance_row.pack(fill='x', pady=(0, 6))
         ttk.Label(
@@ -878,6 +1083,131 @@ class VoiceApp:
             'current', background='#ffd75e', foreground='#101418',
             font=('Consolas', 9, 'bold'))
 
+        paid_page.columnconfigure(0, weight=1)
+        paid_page.rowconfigure(1, weight=1)
+        paid_intro = ttk.LabelFrame(
+            paid_page, text='支持者权益', padding=(14, 10),
+            style='Card.TLabelframe')
+        paid_intro.grid(row=0, column=0, sticky='ew', pady=(0, 8))
+        ttk.Label(
+            paid_intro,
+            text='官方原版剧情免费使用；付费档位提供更深的后续预读、'
+                 '月度非原版剧情 MOD credits 和好友邀请码。',
+            style='Card.TLabel', justify='left',
+            wraplength=980).pack(anchor='w')
+        ttk.Label(
+            paid_intro,
+            text='数据为典型连续剧情下的体验估算，'
+                 '实际受缓存命中和剧情分支影响。',
+            style='CardMuted.TLabel').pack(anchor='w', pady=(4, 0))
+        ttk.Label(
+            paid_intro, textvariable=self.purchase_status_var,
+            style='CardMuted.TLabel').pack(anchor='w', pady=(2, 0))
+
+        paid_cards = ttk.Frame(paid_page)
+        paid_cards.grid(row=1, column=0, sticky='nsew')
+        for column in range(3):
+            paid_cards.columnconfigure(
+                column, weight=1, uniform='paid-card')
+        paid_cards.rowconfigure(0, weight=1)
+        for column, offer in enumerate(PAID_PLAN_OFFERS):
+            card = ttk.LabelFrame(
+                paid_cards, text=offer['name'], padding=(14, 8),
+                style='Card.TLabelframe')
+            card.grid(
+                row=0, column=column, sticky='nsew',
+                padx=(0 if column == 0 else 6,
+                      0 if column == 2 else 6))
+            card.columnconfigure(0, weight=1)
+            card.rowconfigure(3, weight=1)
+            ttk.Label(
+                card, text=offer['tag'],
+                style='PaidBadge.TLabel').grid(
+                    row=0, column=0, sticky='w')
+            ttk.Label(
+                card, text=offer['price'],
+                style='PaidPrice.TLabel').grid(
+                    row=1, column=0, sticky='w', pady=(4, 6))
+            audience_holder = ttk.Frame(
+                card, style='Card.TFrame', height=34)
+            audience_holder.grid(
+                row=2, column=0, sticky='ew', pady=(0, 4))
+            audience_holder.pack_propagate(False)
+            ttk.Label(
+                audience_holder, text=offer['audience'], justify='left',
+                wraplength=290, style='CardMuted.TLabel').pack(
+                    fill='both', expand=True, anchor='nw')
+            feature_rows = ttk.Frame(card, style='Card.TFrame')
+            feature_rows.grid(row=3, column=0, sticky='new')
+            feature_rows.columnconfigure(0, weight=1)
+            for feature_index, value in enumerate(offer['features']):
+                row_height = (
+                    PAID_FEATURE_ROW_HEIGHTS[feature_index]
+                    if feature_index < len(PAID_FEATURE_ROW_HEIGHTS)
+                    else 22)
+                feature_row = ttk.Frame(
+                    feature_rows, style='Card.TFrame',
+                    height=row_height)
+                feature_row.grid(
+                    row=feature_index, column=0, sticky='ew')
+                feature_row.pack_propagate(False)
+                ttk.Label(
+                    feature_row, text='• ' + value, justify='left',
+                    wraplength=250, style='Card.TLabel').pack(
+                        fill='both', expand=True, anchor='nw')
+            if offer['button']:
+                button = ttk.Button(
+                    card, text=offer['button'],
+                    style=offer['style'],
+                    command=lambda tier=offer['tier']:
+                    self._open_paid_plan(tier))
+                button.grid(
+                    row=4, column=0, sticky='ew', pady=(6, 0))
+                self.purchase_buttons[offer['tier']] = button
+            else:
+                ttk.Label(
+                    card, text='当前默认档位',
+                    style='CardMuted.TLabel').grid(
+                        row=4, column=0, sticky='w', pady=(6, 0))
+
+        paid_footer = ttk.Frame(paid_page)
+        paid_footer.grid(row=2, column=0, sticky='ew', pady=(8, 0))
+        paid_footer.columnconfigure(0, weight=3)
+        paid_footer.columnconfigure(1, weight=2)
+        mod_author_frame = ttk.LabelFrame(
+            paid_footer, text='剧情 MOD 作者合作',
+            padding=(14, 9), style='Card.TLabelframe')
+        mod_author_frame.grid(
+            row=0, column=0, sticky='nsew', padx=(0, 6))
+        self.mod_author_link = ttk.Label(
+            mod_author_frame,
+            text='我是剧情MOD作者，想获得专属配音预读？',
+            cursor='hand2', style='Link.TLabel')
+        self.mod_author_link.pack(anchor='w')
+        self.mod_author_link.bind(
+            '<Button-1>', lambda _event: self._copy_qq_group())
+        ttk.Label(
+            mod_author_frame,
+            text='点击上方链接复制 QQ 群号 432210965，'
+                 '加入群聊与维护者沟通合作方式。',
+            style='CardMuted.TLabel', justify='left').pack(
+                anchor='w', pady=(4, 0))
+        mod_credit_frame = ttk.LabelFrame(
+            paid_footer, text='MOD 积分加油包',
+            padding=(14, 9), style='Card.TLabelframe')
+        mod_credit_frame.grid(
+            row=0, column=1, sticky='nsew', padx=(6, 0))
+        ttk.Label(
+            mod_credit_frame,
+            text='仅用于非原版剧情 MOD；'
+                 '非原版角色无法生成且不扣费。',
+            style='CardMuted.TLabel').pack(anchor='w')
+        ttk.Button(
+            mod_credit_frame, text='查看 MOD 积分加油包',
+            command=self._open_credit_package_dialog,
+            style='Primary.TButton').pack(
+                anchor='w', pady=(7, 0))
+
         project_tools = ttk.Frame(about_page)
         project_tools.pack(fill='x', pady=(0, 8))
         ttk.Label(
@@ -910,6 +1240,7 @@ class VoiceApp:
         self.notebook.add(connection_page, text='接入与运行')
         self.notebook.add(user_voice_page, text='个人音色库')
         self.notebook.add(log_page, text='实时日志')
+        self.notebook.add(paid_page, text='付费支持')
         self.notebook.add(about_page, text='项目说明')
         self._render_project_info(
             self.project_info_payload, self.project_info_source)
@@ -1224,6 +1555,269 @@ class VoiceApp:
             return 'break'
         webbrowser.open(url, new=2)
         return 'break'
+
+    def _copy_qq_group(self):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(QQ_FEEDBACK_GROUP)
+            self.root.update_idletasks()
+        except Exception:
+            pass
+        messagebox.showinfo(
+            '加入QQ群',
+            'QQ群号 %s 已复制。\n\n'
+            '请打开 QQ 搜索该群号加入；MOD 作者可在群内说明'
+            '专属配音预读需求。' % QQ_FEEDBACK_GROUP)
+        return 'break'
+
+    def _set_purchase_buttons(self, state):
+        for button in getattr(self, 'purchase_buttons', {}).values():
+            try:
+                button.configure(state=state)
+            except tk.TclError:
+                pass
+
+    def _open_paid_plan(self, tier):
+        if getattr(self, 'opening_purchase', False):
+            return
+        base = self.gateway_var.get().strip().rstrip('/')
+        if not base:
+            messagebox.showerror(
+                '无法获取付费版', '服务地址尚未配置，请先完成连接测试。')
+            return
+        self.opening_purchase = True
+        self.purchase_status_var.set('正在创建爱发电购买链接...')
+        self._set_purchase_buttons('disabled')
+        threading.Thread(
+            target=self._open_paid_plan_worker,
+            args=(base, self.invite_var.get().strip(), str(tier)),
+            daemon=True).start()
+
+    def _open_paid_plan_worker(self, base, invite_code, tier):
+        try:
+            _data, token_payload, _payload, _usage = (
+                self._verify_connection(base, invite_code))
+            result = request_paid_purchase_link(
+                base, token_payload.get('access_token') or '',
+                tier, verify=self.gateway_verify)
+        except Exception as exc:
+            message = str(exc)[:160]
+            self.root.after(
+                0, lambda text=message:
+                self._finish_paid_plan_error(text))
+            return
+        self.root.after(
+            0, lambda value=result:
+            self._finish_paid_plan_open(value))
+
+    def _finish_paid_plan_error(self, message):
+        self.opening_purchase = False
+        self._set_purchase_buttons('normal')
+        self.purchase_status_var.set('暂时无法创建购买链接')
+        messagebox.showerror('无法获取付费版', message)
+
+    def _finish_paid_plan_open(self, result):
+        self.opening_purchase = False
+        self._set_purchase_buttons('normal')
+        name = result.get('plan_name') or result.get('plan_id') or '支持者方案'
+        url = result.get('url') or ''
+        if not url or not webbrowser.open(url, new=2):
+            self.purchase_status_var.set('浏览器未能打开爱发电页面')
+            messagebox.showerror(
+                '无法打开浏览器',
+                '未能打开爱发电购买页面，请检查系统默认浏览器。')
+            return
+        self.purchase_status_var.set(
+            '已打开爱发电：%s；付款后复制自动回复激活码，'
+            '到“接入与运行”页兑换' % name)
+        app_log.event(
+            'ui', 'paid_purchase_link_opened',
+            tier=str(result.get('plan_id') or ''),
+            price_cny=float(result.get('price_cny') or 0.0))
+
+    def _open_credit_package_dialog(self):
+        existing = getattr(self, 'credit_package_dialog', None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except tk.TclError:
+                pass
+        dialog = tk.Toplevel(self.root)
+        self.credit_package_dialog = dialog
+        dialog.title(self._localize('MOD 积分加油包'))
+        dialog.geometry('900x500')
+        dialog.minsize(850, 480)
+        dialog.transient(self.root)
+        dialog.configure(background=self._theme_palette['bg'])
+        dialog.protocol(
+            'WM_DELETE_WINDOW',
+            lambda: self._close_credit_package_dialog(dialog))
+        outer = ttk.Frame(dialog, padding=(18, 14))
+        outer.pack(fill='both', expand=True)
+        ttk.Label(
+            outer, text=self._localize('MOD 积分加油包'),
+            style='Title.TLabel').pack(anchor='w')
+        ttk.Label(
+            outer,
+            text=self._localize(
+                'credits 仅用于非原版剧情 MOD 配音；官方原版剧情始终免费。'
+                '购买后由爱发电自动回复激活码，回到接入页兑换，credits '
+                '永久计入当前账号。'),
+            style='Muted.TLabel', justify='left',
+            wraplength=840).pack(anchor='w', pady=(4, 12))
+        cards = ttk.Frame(outer)
+        cards.pack(fill='both', expand=True)
+        for column in range(3):
+            cards.columnconfigure(
+                column, weight=1, uniform='credit-package')
+        cards.rowconfigure(0, weight=1)
+        for column, offer in enumerate(MOD_CREDIT_PACKAGE_OFFERS):
+            card = ttk.LabelFrame(
+                cards, text=self._localize(offer['name']),
+                padding=(14, 12), style='Card.TLabelframe')
+            card.grid(
+                row=0, column=column, sticky='nsew',
+                padx=(0 if column == 0 else 7,
+                      0 if column == 2 else 7))
+            card.columnconfigure(0, weight=1)
+            card.rowconfigure(4, weight=1)
+            ttk.Label(
+                card, text=self._localize(offer['credits']),
+                style='PaidBadge.TLabel').grid(
+                    row=0, column=0, sticky='w')
+            ttk.Label(
+                card, text=self._localize(offer['price']),
+                style='PaidPrice.TLabel').grid(
+                    row=1, column=0, sticky='w', pady=(6, 3))
+            ttk.Label(
+                card, text=self._localize(offer['estimate']),
+                style='Card.TLabel').grid(
+                    row=2, column=0, sticky='w')
+            ttk.Label(
+                card, text=self._localize(offer['description']),
+                style='CardMuted.TLabel', justify='left',
+                wraplength=230).grid(
+                    row=4, column=0, sticky='nw', pady=(10, 0))
+            if offer.get('enabled'):
+                ttk.Button(
+                    card, text=self._localize('获取加油包'),
+                    style='Gold.TButton',
+                    command=lambda package_id=offer['id']:
+                    self._open_credit_package(package_id)).grid(
+                        row=5, column=0, sticky='ew', pady=(10, 0))
+            else:
+                ttk.Button(
+                    card, text=self._localize('配置商品后开放'),
+                    state='disabled').grid(
+                        row=5, column=0, sticky='ew', pady=(10, 0))
+        ttk.Label(
+            outer,
+            text=self._localize(
+                '三档位于同一爱发电商品页，请在页面内选择对应档位。'
+                '付款后复制自动随机回复的激活码，到接入页兑换；'
+                '可生成句数为按平均台词长度的估算。'),
+            style='Muted.TLabel', justify='left',
+            wraplength=840).pack(anchor='w', pady=(8, 0))
+        package_notice = ttk.Frame(
+            outer, style='Notice.TFrame', padding=(10, 7))
+        package_notice.pack(fill='x', pady=(6, 0))
+        ttk.Label(
+            package_notice,
+            text=self._localize(
+                '注意：非原版角色无法生成配音，也不会扣除 MOD credits。'),
+            style='Notice.TLabel', justify='left').pack(anchor='w')
+        adapt_row = ttk.Frame(
+            package_notice, style='Notice.TFrame')
+        adapt_row.pack(fill='x', pady=(3, 0))
+        ttk.Label(
+            adapt_row,
+            text=self._localize('需要非原版角色适配，请加入'),
+            style='Notice.TLabel').pack(side='left')
+        self.package_adaptation_link = ttk.Label(
+            adapt_row,
+            text=self._localize('QQ群 432210965 详谈'),
+            cursor='hand2', style='NoticeLink.TLabel')
+        self.package_adaptation_link.pack(side='left', padx=(4, 0))
+        self.package_adaptation_link.bind(
+            '<Button-1>', lambda _event: self._copy_qq_group())
+        self._center_dialog(dialog, 900, 500)
+
+    def _center_dialog(self, dialog, width, height):
+        try:
+            self.root.update_idletasks()
+            x = self.root.winfo_rootx() + max(
+                0, (self.root.winfo_width() - width) // 2)
+            y = self.root.winfo_rooty() + max(
+                0, (self.root.winfo_height() - height) // 2)
+            dialog.geometry('%dx%d+%d+%d' % (width, height, x, y))
+        except tk.TclError:
+            pass
+
+    def _close_credit_package_dialog(self, dialog):
+        try:
+            dialog.destroy()
+        finally:
+            if getattr(self, 'credit_package_dialog', None) is dialog:
+                self.credit_package_dialog = None
+
+    def _open_credit_package(self, package_id):
+        if getattr(self, 'opening_purchase', False):
+            return
+        base = self.gateway_var.get().strip().rstrip('/')
+        if not base:
+            messagebox.showerror(
+                '无法购买加油包', '服务地址尚未配置，请先完成连接测试。')
+            return
+        self.opening_purchase = True
+        self.purchase_status_var.set('正在创建 MOD 积分加油包购买链接...')
+        threading.Thread(
+            target=self._open_credit_package_worker,
+            args=(base, self.invite_var.get().strip(), str(package_id)),
+            daemon=True).start()
+
+    def _open_credit_package_worker(self, base, invite_code, package_id):
+        try:
+            _data, token_payload, _payload, _usage = (
+                self._verify_connection(base, invite_code))
+            result = request_credit_package_link(
+                base, token_payload.get('access_token') or '',
+                package_id, verify=self.gateway_verify)
+        except Exception as exc:
+            message = str(exc)[:160]
+            self.root.after(
+                0, lambda text=message:
+                self._finish_credit_package_error(text))
+            return
+        self.root.after(
+            0, lambda value=result:
+            self._finish_credit_package_open(value))
+
+    def _finish_credit_package_error(self, message):
+        self.opening_purchase = False
+        self.purchase_status_var.set('暂时无法创建加油包购买链接')
+        messagebox.showerror('无法购买加油包', message)
+
+    def _finish_credit_package_open(self, result):
+        self.opening_purchase = False
+        url = result.get('url') or ''
+        if not url or not webbrowser.open(url, new=2):
+            self.purchase_status_var.set('浏览器未能打开爱发电加油包页面')
+            messagebox.showerror(
+                '无法打开浏览器',
+                '未能打开爱发电加油包页面，请检查系统默认浏览器。')
+            return
+        self.purchase_status_var.set(
+            '已打开爱发电：%s；付款后复制自动回复激活码，'
+            '到“接入与运行”页兑换' % (
+                result.get('plan_name') or 'MOD 积分加油包'))
+        app_log.event(
+            'ui', 'credit_package_purchase_link_opened',
+            package_id=str(result.get('package_id') or ''),
+            credits=float(result.get('credits') or 0.0),
+            price_cny=float(result.get('price_cny') or 0.0))
 
     def _check_project_info(self, base, token):
         if not base or not token:
