@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import threading
+import time
 
 import line_feedback
 
@@ -16,6 +17,7 @@ import line_feedback
 UI_CONTROL_ENV = 'HUOXIA_UI_CONTROL'
 COMMAND_ACTIONS = frozenset(('regenerate_current', 'report_problem'))
 MAX_COMMAND_ID = 80
+AUTO_ADVANCE_FILENAME = 'auto_advance.json'
 _emit_lock = threading.Lock()
 
 
@@ -132,3 +134,39 @@ def build_problem_report_payload(snapshot, reason, note=''):
         'reason': normalized_reason,
         'note': line_feedback.normalize_note(note, max_len=200),
     }
+
+
+def build_auto_advance_request(dialog_at, snapshot_id=0, now=None):
+    """Build the text-free plugin request written after playback finishes."""
+    try:
+        dialog_time = int(dialog_at)
+        snapshot = max(0, int(snapshot_id or 0))
+    except (TypeError, ValueError):
+        raise ValueError('无效的自动播放台词标识')
+    if dialog_time <= 0:
+        raise ValueError('无效的自动播放台词时间')
+    created_at = int(round(
+        (time.time() if now is None else float(now)) * 1000.0))
+    return {
+        'dialog_at': dialog_time,
+        'created_at': created_at,
+        'snapshot_id': snapshot,
+    }
+
+
+def write_auto_advance_request(data_dir, dialog_at, snapshot_id=0,
+                               now=None):
+    """Atomically publish one one-shot auto-advance request for the plugin."""
+    payload = build_auto_advance_request(
+        dialog_at, snapshot_id=snapshot_id, now=now)
+    directory = os.fspath(data_dir)
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, AUTO_ADVANCE_FILENAME)
+    temporary = path + '.tmp'
+    with open(temporary, 'w', encoding='utf-8') as handle:
+        json.dump(payload, handle, ensure_ascii=True,
+                  separators=(',', ':'))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    return path

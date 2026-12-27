@@ -2501,6 +2501,8 @@ def main():
     control_enabled = playback_control.control_enabled()
     current_line_lock = threading.Lock()
     current_line_holder = {'snapshot': None, 'next_id': 1}
+    auto_advance_lock = threading.Lock()
+    auto_advance_state = {'dialog_at': 0}
     control_q = queue.Queue()
     regenerate_q = queue.Queue()
     feedback_q = queue.Queue()
@@ -2516,7 +2518,7 @@ def main():
 
     def publish_current_line(plan, cleaned, speaker, cache_spk, oid,
                              art_obj, face, inner_thought, effect, source,
-                             duration, meta, event_seq=0):
+                             duration, meta, event_seq=0, dialog_at=0):
         with current_line_lock:
             snapshot_id = int(current_line_holder['next_id'])
             current_line_holder['next_id'] = snapshot_id + 1
@@ -2525,6 +2527,7 @@ def main():
         snapshot = {
             'id': snapshot_id,
             'event_seq': int(event_seq or 0),
+            'dialog_at': int(dialog_at or 0),
             'text': str(cleaned or ''),
             'speech_text': str(plan.speech_text or ''),
             'lookup_text': str(plan.lookup_text or ''),
@@ -2612,6 +2615,50 @@ def main():
             print('  [语速处理失败] %.2fx：%s，使用原速播放'
                   % (speed, str(exc)[:70]), flush=True)
             return arr
+
+    def wait_for_playback_tail():
+        """Wait for the output buffer to drain after the final audio block."""
+        latency = float(getattr(player, 'latency_seconds', 0.08) or 0.08)
+        wait = max(0.03, min(0.25, latency + 0.03))
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            if cancel.is_set() or playback_interrupt.is_set():
+                return False
+            time.sleep(0.01)
+        return not (cancel.is_set() or playback_interrupt.is_set())
+
+    def maybe_request_auto_advance(snapshot, played):
+        """Publish one auto-advance request only after this line fully plays."""
+        if (not played or not snapshot
+                or not runtime_paths.auto_play_enabled()):
+            return False
+        if cancel.is_set() or playback_interrupt.is_set():
+            return False
+        with current_line_lock:
+            live_snapshot = current_line_holder.get('snapshot')
+            still_current = bool(
+                live_snapshot
+                and int(live_snapshot.get('id') or 0)
+                == int(snapshot.get('id') or 0))
+        if not still_current or not wait_for_playback_tail():
+            return False
+        dialog_at = int(snapshot.get('dialog_at') or 0)
+        if dialog_at <= 0:
+            return False
+        with auto_advance_lock:
+            if int(auto_advance_state.get('dialog_at') or 0) == dialog_at:
+                return False
+            try:
+                playback_control.write_auto_advance_request(
+                    runtime_paths.user_data_dir(), dialog_at,
+                    snapshot_id=snapshot.get('id') or 0)
+            except Exception as exc:
+                print('  [自动播放请求失败] %s'
+                      % str(exc)[:80], flush=True)
+                return False
+            auto_advance_state['dialog_at'] = dialog_at
+        print('  [自动播放] 本句播放完成，请求推进一步', flush=True)
+        return True
 
     def skip_combat_talk(scene_name, text, art=''):
         if not combat_filter.should_skip_combat_talk(
@@ -2922,12 +2969,13 @@ def main():
                     scene_profiles=scene_effect_profiles,
                     script=resolved_script,
                     line_index=resolved_index)
-                publish_current_line(
+                local_snapshot = publish_current_line(
                     plan, cleaned, speaker, cache_spk, oid, art_obj,
                     face, inner_thought, effect,
                     ('user-cache' if user_cache_hit else 'local-cache'),
                     meta.get('dur') or 0.0, meta,
-                    event_seq=event_seq)
+                    event_seq=event_seq,
+                    dialog_at=int(round(t_emit * 1000.0)))
                 fx = (' [音效=%s]' % audio_effects.profile_name(effect)) if effect else ''
                 if args.verbose:
                     print('[%s] %s %s%s %s %s %s  ♪ %.1fs'
@@ -2936,6 +2984,7 @@ def main():
                              fx, vtag, speaker or cache_spk or '旁白',
                              cleaned[:14], meta.get('dur', 0)),
                           flush=True)
+                played = False
                 if player:
                     try:
                         data, _ = sf.read(path, dtype='float32')
@@ -2946,9 +2995,10 @@ def main():
                             data.astype(np.float32), eng.sr, effect, text=cleaned)
                         data = audio_effects.apply_output_gain(
                             data, runtime_paths.playback_volume_percent())
-                        play_wave(data.astype(np.float32))
+                        played = play_wave(data.astype(np.float32))
                     except Exception as e:
                         print('  [缓存播放失败] %s: %s' % (cleaned[:12], str(e)[:60]), flush=True)
+                maybe_request_auto_advance(local_snapshot, played)
                 try:
                     render_log.log(
                         # 本机磁盘命中，本次没有访问网关；cache_origin
@@ -3274,10 +3324,11 @@ def main():
             current_source = (
                 'user-voice' if is_user_voice else
                 ('gateway-cache' if cloud_status == 'hit' else 'cloud'))
-            publish_current_line(
+            current_snapshot = publish_current_line(
                 plan, cleaned, speaker, cache_spk, oid, art_obj,
                 face, inner_thought, effect, current_source, dur,
-                current_meta, event_seq=event_seq)
+                current_meta, event_seq=event_seq,
+                dialog_at=int(round(t_emit * 1000.0)))
             fx = (' [音效=%s]' % audio_effects.profile_name(effect)) if effect else ''
             if is_user_voice or cloud_status == 'user':
                 cloud_label = '用户音色'
@@ -3292,6 +3343,7 @@ def main():
                      emotion_label(spec.get('emotion'), spec.get('intensity')),
                      face_label(style), fx, vtag, log_name,
                      dur, cleaned[:14]), flush=True)
+            played = False
             if player and not cancel.is_set():
                 try:
                     play_arr = audio_effects.process_for_playback(
@@ -3299,10 +3351,11 @@ def main():
                         eng.sr, effect, text=cleaned)
                     play_arr = audio_effects.apply_output_gain(
                         play_arr, runtime_paths.playback_volume_percent())
-                    play_wave(play_arr)
+                    played = play_wave(play_arr)
                 except Exception as e:
                     print('  [播放失败] %s: %s'
                           % (cleaned[:12], str(e)[:60]), flush=True)
+            maybe_request_auto_advance(current_snapshot, played)
             if not reused_claim and is_user_voice and usage is not None:
                 print_user_credit_generation(usage)
                 refresh_user_balance_async()
@@ -3628,6 +3681,8 @@ def main():
                     except Exception as exc:
                         print('  [重新生成播放失败] %s'
                               % str(exc)[:80], flush=True)
+                if played and still_current:
+                    maybe_request_auto_advance(snapshot, True)
                 try:
                     render_log.log(
                         src='user-regenerate',

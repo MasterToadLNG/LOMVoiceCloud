@@ -21,6 +21,7 @@ MAX_PLAYBACK_VOLUME_PERCENT = 125
 DEFAULT_PLAYBACK_SPEED = 1.0
 MIN_PLAYBACK_SPEED = 0.5
 MAX_PLAYBACK_SPEED = 3.0
+DEFAULT_AUTO_PLAY = False
 
 
 def _env_path(name):
@@ -162,6 +163,17 @@ def playback_speed():
         speed = DEFAULT_PLAYBACK_SPEED
     return round(
         max(MIN_PLAYBACK_SPEED, min(MAX_PLAYBACK_SPEED, speed)), 2)
+
+
+def auto_play_enabled():
+    """Return whether linear-story audio completion advances one dialogue."""
+    value = os.environ.get('HUOXIA_AUTO_PLAY')
+    if value is None:
+        value = load_config().get('auto_play_enabled', DEFAULT_AUTO_PLAY)
+    if isinstance(value, bool):
+        return value
+    return str(value or '').strip().lower() in (
+        '1', 'true', 'yes', 'on')
 
 
 def product_info():

@@ -136,8 +136,10 @@ class Player:
             self.stream.start()
         try:
             latency_ms = float(self.stream.latency) * 1000.0
+            self.latency_seconds = float(self.stream.latency)
             print('[播放] 输出缓冲 %.0f ms' % latency_ms, flush=True)
         except Exception:
+            self.latency_seconds = 0.08
             pass
 
     def play(self, wav, cancel=None):

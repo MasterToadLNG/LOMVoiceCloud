@@ -14,10 +14,10 @@ using UnityEngine;
 
 namespace LomVoice
 {
-    [BepInPlugin("com.lom.voicespy", "LOM Voice Spy", "0.1.6")]
+    [BepInPlugin("com.lom.voicespy", "LOM Voice Spy", "0.1.7")]
     public class VoiceSpy : BaseUnityPlugin
     {
-        const string PluginVersion = "0.1.6";
+        const string PluginVersion = "0.1.7";
         static readonly object _lock = new object();
         static readonly Queue<string> _queue = new Queue<string>();
         static readonly AutoResetEvent _signal = new AutoResetEvent(false);
@@ -62,6 +62,15 @@ namespace LomVoice
         static PropertyInfo _speakingProp;
         static PropertyInfo _charNameProp;
         static bool _debugEnabled;
+        static string _autoAdvancePath;
+        static string _lastAutoAdvanceRaw = "";
+        static float _nextAutoAdvancePoll = 0f;
+        static readonly object _autoAdvanceLock = new object();
+        static long _lastDialogueAt = 0;
+        static int _autoAdvanceHandled = 0;
+        static int _autoAdvanceIgnored = 0;
+        static string _autoAdvanceLastReason = "idle";
+        static long _autoAdvanceLastAt = 0;
 
         sealed class OptionIdentity
         {
@@ -144,6 +153,7 @@ namespace LomVoice
                     _branchSw = null;
                 }
                 _dataDir = dir;
+                _autoAdvancePath = Path.Combine(dir, "auto_advance.json");
                 _startedAt = DateTime.UtcNow.ToString("o");
                 if (_debugEnabled)
                 {
@@ -168,6 +178,12 @@ namespace LomVoice
         void RefreshRuntimeStatus()
         {
             try { WriteRuntimeStatus(_dataDir); }
+            catch { }
+        }
+
+        void Update()
+        {
+            try { PollAutoAdvance(); }
             catch { }
         }
 
@@ -407,12 +423,333 @@ namespace LomVoice
                 .Append(Escape(_choiceHookLast)).Append("\"");
             sb.Append(",\"choice_hook_last_at\":")
                 .Append(_choiceHookLastAt);
+            sb.Append(",\"auto_advance_handled\":")
+                .Append(_autoAdvanceHandled);
+            sb.Append(",\"auto_advance_ignored\":")
+                .Append(_autoAdvanceIgnored);
+            sb.Append(",\"auto_advance_last_reason\":\"")
+                .Append(Escape(_autoAdvanceLastReason)).Append("\"");
+            sb.Append(",\"auto_advance_last_at\":")
+                .Append(_autoAdvanceLastAt);
             sb.Append('}');
             string runtimePath = Path.Combine(dir, "plugin_runtime.json");
             lock (_runtimeLock)
             {
                 File.WriteAllText(
                     runtimePath, sb.ToString(), new UTF8Encoding(false));
+            }
+        }
+
+        static bool TryParseAutoAdvanceRequest(
+                string raw, out long dialogAt, out long createdAt)
+        {
+            dialogAt = JsonLongField(raw, "dialog_at");
+            createdAt = JsonLongField(raw, "created_at");
+            return dialogAt > 0 && createdAt > 0;
+        }
+
+        static long JsonLongField(string raw, string name)
+        {
+            if (string.IsNullOrEmpty(raw) || string.IsNullOrEmpty(name))
+                return 0;
+            string marker = "\"" + name + "\":";
+            int at = raw.IndexOf(marker, StringComparison.Ordinal);
+            if (at < 0) return 0;
+            int i = at + marker.Length;
+            while (i < raw.Length && char.IsWhiteSpace(raw[i])) i++;
+            bool negative = false;
+            if (i < raw.Length && raw[i] == '-')
+            {
+                negative = true;
+                i++;
+            }
+            long value = 0;
+            bool any = false;
+            while (i < raw.Length && raw[i] >= '0' && raw[i] <= '9')
+            {
+                any = true;
+                value = value * 10 + (raw[i] - '0');
+                i++;
+            }
+            if (!any) return 0;
+            return negative ? -value : value;
+        }
+
+        static void NoteAutoAdvance(bool handled, string reason)
+        {
+            if (handled) Interlocked.Increment(ref _autoAdvanceHandled);
+            else Interlocked.Increment(ref _autoAdvanceIgnored);
+            lock (_autoAdvanceLock)
+            {
+                _autoAdvanceLastReason = reason ?? "";
+                _autoAdvanceLastAt = UnixMilliseconds();
+            }
+            try { WriteRuntimeStatus(_dataDir); }
+            catch { }
+        }
+
+        static void PollAutoAdvance()
+        {
+            if (string.IsNullOrEmpty(_autoAdvancePath))
+                return;
+            float tick = Time.unscaledTime;
+            if (tick < _nextAutoAdvancePoll) return;
+            _nextAutoAdvancePoll = tick + 0.1f;
+            if (!File.Exists(_autoAdvancePath)) return;
+
+            string raw;
+            try
+            {
+                raw = File.ReadAllText(
+                    _autoAdvancePath, new UTF8Encoding(false)).Trim();
+            }
+            catch
+            {
+                return;
+            }
+            if (string.IsNullOrEmpty(raw)
+                    || string.Equals(
+                        raw, _lastAutoAdvanceRaw, StringComparison.Ordinal))
+                return;
+
+            long dialogAt;
+            long createdAt;
+            if (!TryParseAutoAdvanceRequest(
+                    raw, out dialogAt, out createdAt))
+            {
+                _lastAutoAdvanceRaw = raw;
+                NoteAutoAdvance(false, "invalid_request");
+                return;
+            }
+            long now = UnixMilliseconds();
+            if (createdAt > now + 5000 || now - createdAt > 10000)
+            {
+                _lastAutoAdvanceRaw = raw;
+                NoteAutoAdvance(false, "stale_request");
+                return;
+            }
+            lock (_autoAdvanceLock)
+            {
+                if (_lastDialogueAt <= 0 || dialogAt != _lastDialogueAt)
+                {
+                    _lastAutoAdvanceRaw = raw;
+                    NoteAutoAdvance(false, "dialogue_mismatch");
+                    return;
+                }
+            }
+
+            string reason;
+            int result = TryAdvanceLinearStory(out reason);
+            if (result == 2) return;
+            _lastAutoAdvanceRaw = raw;
+            NoteAutoAdvance(
+                result == 1,
+                result == 1 ? "advanced" : reason);
+        }
+
+        static object GetStaticMember(Type type, string name)
+        {
+            if (type == null) return null;
+            try
+            {
+                PropertyInfo property = type.GetProperty(
+                    name, BindingFlags.Public | BindingFlags.NonPublic
+                        | BindingFlags.Static);
+                if (property != null)
+                    return property.GetValue(null, null);
+                FieldInfo field = type.GetField(
+                    name, BindingFlags.Public | BindingFlags.NonPublic
+                        | BindingFlags.Static);
+                return field == null ? null : field.GetValue(null);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        static object GetMember(Type type, object instance, string name)
+        {
+            if (type == null || instance == null) return null;
+            try
+            {
+                PropertyInfo property = type.GetProperty(
+                    name, BindingFlags.Public | BindingFlags.NonPublic
+                        | BindingFlags.Instance);
+                if (property != null)
+                    return property.GetValue(instance, null);
+                FieldInfo field = type.GetField(
+                    name, BindingFlags.Public | BindingFlags.NonPublic
+                        | BindingFlags.Instance);
+                return field == null ? null : field.GetValue(instance);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        static bool GetBoolMember(Type type, object instance, string name)
+        {
+            object value = GetMember(type, instance, name);
+            return value is bool && (bool)value;
+        }
+
+        static bool ChoiceMenuVisible()
+        {
+            try
+            {
+                Type menuType = AccessTools.TypeByName("Fungus.MenuDialog");
+                if (menuType == null) return false;
+                FieldInfo buttonsField = menuType.GetField(
+                    "cachedButtons", BindingFlags.Public
+                        | BindingFlags.NonPublic | BindingFlags.Instance);
+                UnityEngine.Object[] menus =
+                    UnityEngine.Object.FindObjectsOfType(menuType);
+                for (int i = 0; i < menus.Length; i++)
+                {
+                    Behaviour behaviour = menus[i] as Behaviour;
+                    if (behaviour == null || !behaviour.isActiveAndEnabled)
+                        continue;
+                    if (buttonsField == null) return true;
+                    Array buttons = buttonsField.GetValue(menus[i]) as Array;
+                    if (buttons == null) continue;
+                    foreach (object item in buttons)
+                    {
+                        UnityEngine.UI.Button button =
+                            item as UnityEngine.UI.Button;
+                        if (button != null && button.isActiveAndEnabled)
+                            return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        static bool DiceMenuVisible()
+        {
+            try
+            {
+                Type diceType = AccessTools.TypeByName(
+                    "Mortal.Story.DiceMenuDialog");
+                if (diceType == null) return false;
+                UnityEngine.Object[] menus =
+                    UnityEngine.Object.FindObjectsOfType(diceType);
+                for (int i = 0; i < menus.Length; i++)
+                {
+                    Behaviour behaviour = menus[i] as Behaviour;
+                    if (behaviour != null && behaviour.isActiveAndEnabled)
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        static int TryAdvanceLinearStory(out string reason)
+        {
+            reason = "";
+            try
+            {
+                string scene = UnityEngine.SceneManagement.SceneManager
+                    .GetActiveScene().name;
+                if (!string.Equals(scene, "Story", StringComparison.Ordinal))
+                {
+                    reason = "scene:" + scene;
+                    return 0;
+                }
+                Type storyType = AccessTools.TypeByName(
+                    "Mortal.Story.StoryManager");
+                object story = GetStaticMember(storyType, "Instance");
+                if (storyType == null || story == null)
+                {
+                    reason = "story_manager_missing";
+                    return 0;
+                }
+                if (!GetBoolMember(storyType, story, "EnableAction"))
+                {
+                    reason = "story_action_disabled";
+                    return 0;
+                }
+                string[] blockedFields = new string[] {
+                    "_panelOpen", "_logOpen", "_menuOpen",
+                    "_statusOpen", "_skipDialog", "_autoDialog"
+                };
+                for (int i = 0; i < blockedFields.Length; i++)
+                {
+                    if (GetBoolMember(
+                            storyType, story, blockedFields[i]))
+                    {
+                        reason = "blocked" + blockedFields[i];
+                        return 0;
+                    }
+                }
+                if (ChoiceMenuVisible())
+                {
+                    reason = "choice_menu";
+                    return 0;
+                }
+                if (DiceMenuVisible())
+                {
+                    reason = "dice_menu";
+                    return 0;
+                }
+
+                Type sayType = AccessTools.TypeByName("Fungus.SayDialog");
+                Type writerType = AccessTools.TypeByName("Fungus.Writer");
+                Type inputType = AccessTools.TypeByName(
+                    "Fungus.DialogInput");
+                if (sayType == null || writerType == null
+                        || inputType == null)
+                {
+                    reason = "dialogue_type_missing";
+                    return 0;
+                }
+                MethodInfo getSay = sayType.GetMethod(
+                    "GetSayDialog", BindingFlags.Public
+                        | BindingFlags.Static);
+                object say = getSay == null
+                    ? null : getSay.Invoke(null, null);
+                UnityEngine.Component component =
+                    say as UnityEngine.Component;
+                if (component == null)
+                {
+                    reason = "say_dialog_missing";
+                    return 0;
+                }
+                object writer = component.GetComponent(writerType);
+                PropertyInfo waiting = writerType.GetProperty(
+                    "IsWaitingForInput", BindingFlags.Public
+                        | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (writer == null || waiting == null)
+                {
+                    reason = "writer_missing";
+                    return 0;
+                }
+                object waitingValue = waiting.GetValue(writer, null);
+                if (!(waitingValue is bool) || !(bool)waitingValue)
+                {
+                    reason = "writer_busy";
+                    return 2;
+                }
+                object input = component.GetComponent(inputType);
+                MethodInfo nextLine = inputType.GetMethod(
+                    "SetNextLineFlag", BindingFlags.Public
+                        | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (input == null || nextLine == null)
+                {
+                    reason = "next_line_missing";
+                    return 0;
+                }
+                nextLine.Invoke(input, null);
+                reason = "advanced";
+                return 1;
+            }
+            catch (Exception error)
+            {
+                reason = "exception:" + ExceptionSummary(error);
+                return 0;
             }
         }
 
@@ -431,7 +768,12 @@ namespace LomVoice
 
         static long UnixMilliseconds()
         {
-            return (long)(DateTime.UtcNow -
+            return UnixMilliseconds(DateTime.UtcNow);
+        }
+
+        static long UnixMilliseconds(DateTime value)
+        {
+            return (long)(value.ToUniversalTime() -
                 new DateTime(1970, 1, 1, 0, 0, 0,
                     DateTimeKind.Utc)).TotalMilliseconds;
         }
@@ -1274,6 +1616,11 @@ namespace LomVoice
                 string scene = "";
                 try { scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name; }
                 catch { }
+                long dialogueAt = UnixMilliseconds(now);
+                lock (_autoAdvanceLock)
+                {
+                    _lastDialogueAt = dialogueAt;
+                }
 
                 Enqueue(BuildJson(now, speaker, text, scene, art));
                 if (_debugEnabled)
@@ -2066,7 +2413,7 @@ namespace LomVoice
         {
             StringBuilder sb = new StringBuilder(256);
             sb.Append("{\"t\":");
-            sb.Append((long)(t - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds);
+            sb.Append(UnixMilliseconds(t));
             sb.Append(",\"speaker\":\"");
             sb.Append(Escape(speaker));
             sb.Append("\",\"text\":\"");
