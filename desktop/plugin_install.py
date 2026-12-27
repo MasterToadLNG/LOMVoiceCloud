@@ -11,7 +11,7 @@ import subprocess
 PLUGIN_NAME = 'LomVoiceSpy.dll'
 PLUGIN_NAME_BEPINEX6 = 'LomVoiceSpy.BepInEx6.dll'
 PATH_FILE_NAME = 'LomVoiceSpy.path.txt'
-PLUGIN_VERSION = '0.1.6'
+PLUGIN_VERSION = '0.1.7'
 
 
 def _digest(path):

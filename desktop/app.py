@@ -557,6 +557,8 @@ class VoiceApp:
         self.playback_speed_text_var = self._ui_var(
             value='%.2fx' % speed)
         self._speed_save_after = None
+        self.auto_play_var = tk.BooleanVar(
+            value=runtime_paths.auto_play_enabled())
         self.runtime_var = self._ui_var(value='请选择游戏目录')
         self.compatibility_var = self._ui_var(
             value='兼容矩阵：等待选择游戏目录')
@@ -957,6 +959,12 @@ class VoiceApp:
             command=self._on_speed_changed)
         self.playback_speed_scale.pack(
             fill='x', expand=True, pady=(7, 0))
+        self.auto_play_check = ttk.Checkbutton(
+            status,
+            text='线性剧情自动播放（读完一句后进入下一句）',
+            variable=self.auto_play_var,
+            command=self._toggle_auto_play)
+        self.auto_play_check.pack(anchor='w', pady=(7, 0))
         controls = ttk.Frame(status, style='Card.TFrame')
         controls.pack(fill='x', pady=(8, 0))
         self.start_button = ttk.Button(
@@ -2062,6 +2070,14 @@ class VoiceApp:
         self.playback_speed_text_var.set('%.2fx' % speed)
         self._persist_speed()
 
+    def _toggle_auto_play(self):
+        enabled = bool(self.auto_play_var.get())
+        runtime_paths.save_config({
+            'auto_play_enabled': enabled,
+        })
+        app_log.event(
+            'ui', 'auto_play_toggle', enabled=enabled)
+
     def _export_diagnostics(self):
         if self.exporting_diagnostics:
             return
@@ -2160,6 +2176,7 @@ class VoiceApp:
                 runtime_paths.MIN_PLAYBACK_SPEED,
                 min(runtime_paths.MAX_PLAYBACK_SPEED,
                     round(float(self.playback_speed_var.get()), 2))),
+            'auto_play_enabled': bool(self.auto_play_var.get()),
         }
         entered_key = self.user_key_var.get().strip()
         if entered_key:
