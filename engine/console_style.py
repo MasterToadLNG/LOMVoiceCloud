@@ -43,8 +43,10 @@ def highlighted(text, enabled=True):
     return SPOKEN + text + RESET
 
 
-def print_current_text(text, enabled=True, status=''):
+def print_current_text(text, enabled=True, status='', tag=''):
     prefix = '  ▶ 当前台词：'
+    if tag:
+        prefix += str(tag)
     if status:
         prefix += '[%s] ' % status
     line = prefix + highlighted(text, enabled)

@@ -12,10 +12,19 @@ ANIMAL_ART_IDS = frozenset({
     'monkey1',
     'parrot1',
     'pig1',
+    'snake1',
+    'special911',  # 夏灵犀 MOD：蛟龙
     'horse',
     'horse2',
     'forest_rage',
 })
+
+ANIMAL_ART_PREFIXES = (
+    'hrscricket',       # 夏灵犀 MOD：蟋蟀角色族
+    'hrs_cricket',
+    'hrswulinggyoryong',
+    'hrs_wl_gyoryong',
+)
 
 ANIMAL_SPEAKERS = frozenset({
     '火闪电',
@@ -36,7 +45,12 @@ def is_animal_art(art_id=''):
     match = re.search(r'obj=([a-z_][a-z0-9_]*)', raw)
     if match:
         raw = match.group(1)
-    return raw in ANIMAL_ART_IDS or _ART_SUFFIX.sub('', raw) in ANIMAL_ART_IDS
+    base = _ART_SUFFIX.sub('', raw)
+    return (
+        raw in ANIMAL_ART_IDS
+        or base in ANIMAL_ART_IDS
+        or any(raw.startswith(prefix) for prefix in ANIMAL_ART_PREFIXES)
+    )
 
 
 def is_animal_speaker(speaker=''):

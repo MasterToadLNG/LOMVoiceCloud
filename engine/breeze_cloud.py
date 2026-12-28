@@ -117,6 +117,9 @@ def cloud_error_summary(error):
         parts.append('request_id=%s' % request_id)
     if history_id:
         parts.append('history_item_id=%s' % history_id)
+    detail = ' '.join(str(getattr(error, 'detail', '') or '').split())[:100]
+    if detail:
+        parts.append('detail=%s' % detail)
     return ' '.join(parts) or str(error or '')[:100]
 
 

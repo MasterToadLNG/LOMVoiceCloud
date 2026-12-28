@@ -282,6 +282,27 @@ def resolved_scene_context(script, line_index):
     return value, index
 
 
+def scene_text_canonical(text):
+    """Normalize a line for safe scene-lookup text comparison."""
+    return scene_locator.SceneLocator._canonical_text(text)
+
+
+def scene_text_matches_event(cleaned, scene_text):
+    """Only reuse scene-index text when it is the same normalized line."""
+    left = scene_text_canonical(cleaned)
+    right = scene_text_canonical(scene_text)
+    return bool(left and right and left == right)
+
+
+def scene_lookup_text(cleaned, scene_text):
+    """Never let a mismatched scene candidate replace the actual event text."""
+    return (
+        str(scene_text or '')
+        if scene_text_matches_event(cleaned, scene_text)
+        else str(cleaned or '')
+    )
+
+
 def plan_credit_source(plan, user_voice=False):
     """Describe whether a render event was platform, MOD credits or user."""
     if user_voice:
@@ -290,6 +311,31 @@ def plan_credit_source(plan, user_voice=False):
         'mod'
         if str(getattr(plan, 'content_scope', '') or '') == 'mod'
         else 'platform')
+
+
+def apply_remote_plan_identity(plan, oid, info, cache_spk, obj):
+    """Adopt a server-authoritative role when HRS offscreen text says narration."""
+    remote_oid = str(getattr(plan, 'oid', '') or '').strip()
+    if (not getattr(plan, 'remote', False)
+            or not remote_oid
+            or remote_oid == str(oid or '').strip()):
+        return oid, info, cache_spk
+    updated = dict((obj or {}).get(remote_oid) or {})
+    updated.update(getattr(plan, 'info', {}) or {})
+    return (
+        remote_oid,
+        updated or info,
+        str(updated.get('speaker') or cache_spk or ''),
+    )
+
+
+def current_line_content_tag(plan):
+    """Return the visible content marker used by console and UI logs."""
+    return (
+        '[mod] '
+        if str(getattr(plan, 'content_scope', '') or '') == 'mod'
+        else ''
+    )
 
 
 def branch_prefetch_job(row, seq, obj, generation):
@@ -611,6 +657,10 @@ def main():
     ap.add_argument('--prefetch-branch-budget', type=float, default=30.0,
                     help='仅分支头部预读的预估积分上限，'
                          '不含普通预读和实时生成（默认 30）')
+    ap.add_argument(
+        '--allow-mod-prefetch', action='store_true',
+        default=runtime_paths.mod_prefetch_enabled(),
+        help='明确允许为已适配的 MOD 后台预读；会消耗用户 MOD credits')
     ap.add_argument('--tts-concurrency', type=int, default=0,
                     help='云端总并发上限（0=自动读取账号权益）')
     ap.add_argument('--no-start-last', action='store_true',
@@ -869,7 +919,8 @@ def main():
             local_planner,
             user_voice_matches=user_voice_matches,
             user_account_fingerprint=user_voice_fingerprint,
-            strict=runtime_paths.product_mode())
+            strict=runtime_paths.product_mode(),
+            allow_mod_prefetch=bool(args.allow_mod_prefetch))
     else:
         planner = local_planner
     slot_names = {s['id']: s.get('name') or s['id'] for s in slot_plan.get('slots', [])}
@@ -983,6 +1034,7 @@ def main():
              'script_variant': text_normalizer.ZH_HANS,
              'pf_selection_pending': {},
              'selection_event_seen': {},
+             'recent_selection': {},
              'pf_pending': set(), 'pf_generation': 0, 'in_combat': False,
              'pf_window': set(),
              'combat_skip_texts': combat_talk_texts,
@@ -1891,6 +1943,12 @@ def main():
         remote_plan = localize_prefetch_plan(
             remote_plan,
             state.get('script_variant') or text_normalizer.ZH_HANS)
+        if (isinstance(remote_plan, dict)
+                and str((remote_plan.get('route_lock') or {})
+                        .get('reason') or '') ==
+                'mod_prefetch_not_enabled'):
+            state['pf_window'].clear()
+            return
         remote_by_index = server_prefetch_candidates(remote_plan)
         if remote_by_index is None:
             state['pf_window'].clear()
@@ -2271,6 +2329,13 @@ def main():
             pf_metrics.record_selection_skipped('duplicate_event')
             return
         seen[dedup_key] = now
+        state['recent_selection'] = {
+            'script': script,
+            'index': idx,
+            'key': key,
+            'kind': kind,
+            'at': now,
+        }
         plan_method = getattr(planner, 'prefetch_plan', None)
         if plan_method is None:
             pf_metrics.record_selection_skipped('server_unavailable')
@@ -2302,6 +2367,8 @@ def main():
             state.get('script_variant') or text_normalizer.ZH_HANS)
         rows = remote_plan.get('selection_heads') or ()
         metadata = remote_plan.get('selection_plan') or {}
+        if metadata.get('reason') == 'mod_prefetch_not_enabled':
+            return
         if not rows:
             reason = str(metadata.get('reason') or 'no_target')
             pf_metrics.record_selection_skipped(reason)
@@ -2863,7 +2930,7 @@ def main():
             if art_obj:
                 log_portrait_voice(art_obj, info,
                                    portrait_source(art_obj, voice_match))
-            lookup_text = scene_text or cleaned
+            lookup_text = scene_lookup_text(cleaned, scene_text)
             fallback_name = ''
             if not oid:
                 # 没有说话人：自由活动的互动描述是主角视角 → 赵活；其余用旁白。
@@ -2897,6 +2964,8 @@ def main():
             prompt_speaker = '' if fallback_name else speaker
             resolved_script, resolved_index = resolved_scene_context(
                 located_script, located_index)
+            if not scene_text_matches_event(cleaned, scene_text):
+                resolved_script, resolved_index = '', -1
             plan = build_plan_safe(
                 '实时',
                 lookup_text, prompt_speaker, info_oid, oid,
@@ -2912,6 +2981,8 @@ def main():
             if plan is None:
                 stats['skip'] += 1
                 continue
+            oid, info_oid, cache_spk = apply_remote_plan_identity(
+                plan, oid, info_oid, cache_spk, obj)
             spec, ins, speech_text = plan.spec, plan.instruction, plan.speech_text
             style = plan.style
             settings = plan.settings
@@ -2957,7 +3028,8 @@ def main():
                 cache_origin = meta.get('cache_origin') or 'unknown'
                 cache_label = '用户音色缓存' if user_cache_hit else '本地缓存'
                 console_style.print_current_text(
-                    cleaned, color_enabled, status=cache_label)
+                    cleaned, color_enabled, status=cache_label,
+                    tag=current_line_content_tag(plan))
                 emo = meta.get('emo') or spec.get('emotion')
                 inten = meta.get('intensity') or spec.get('intensity')
                 effect = playback_effect_for_plan(
@@ -3337,7 +3409,8 @@ def main():
             else:
                 cloud_label = '云端生成'
             console_style.print_current_text(
-                cleaned, color_enabled, status=cloud_label)
+                cleaned, color_enabled, status=cloud_label,
+                tag=current_line_content_tag(plan))
             print('[%s] %s %s%s %s %s %.1fs音频  %s'
                   % (cloud_label,
                      emotion_label(spec.get('emotion'), spec.get('intensity')),
@@ -3987,6 +4060,22 @@ def main():
                                     state.get('script_variant')
                                     or text_normalizer.ZH_HANS),
                             }
+                            recent_selection = (
+                                state.get('recent_selection') or {})
+                            current_script_for_selection = str(
+                                state.get('script') or '')
+                            if (recent_selection.get('key')
+                                    and recent_selection.get('script')
+                                    == current_script_for_selection
+                                    and time.time() - float(
+                                        recent_selection.get('at') or 0)
+                                    <= 60.0):
+                                session_payload.update({
+                                    'selection_key': str(
+                                        recent_selection.get('key') or ''),
+                                    'selection_kind': str(
+                                        recent_selection.get('kind') or ''),
+                                })
                             if not state.get('session_free_bootstrap_sent'):
                                 session_payload['free_followups'] = dict(
                                     list(

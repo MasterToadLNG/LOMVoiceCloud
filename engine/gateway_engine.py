@@ -26,10 +26,11 @@ CLIENT_CAPABILITIES = ['official_context_v2']
 class GatewayError(RuntimeError):
     """HTTP gateway failure with retry metadata."""
 
-    def __init__(self, message, status_code=None, code=''):
+    def __init__(self, message, status_code=None, code='', detail=''):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+        self.detail = str(detail or '')
         self.history_item_id = ''
 
 
@@ -354,7 +355,7 @@ class GatewayEngine:
                 raise GatewayError(
                     '%s失败：HTTP %s %s'
                     % (label, response.status_code, detail),
-                    response.status_code)
+                    response.status_code, detail=detail)
             data = response.json()
             if not isinstance(data, dict):
                 raise GatewayError('%s响应无效' % label)
@@ -441,7 +442,7 @@ class GatewayEngine:
                 raise GatewayError(
                     '网关合成失败：HTTP %s %s'
                     % (response.status_code, str(detail)[:100]),
-                    response.status_code)
+                    response.status_code, detail=str(detail)[:100])
             try:
                 arr, sr = sf.read(
                     io.BytesIO(response.content), dtype='float32')

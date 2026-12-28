@@ -44,3 +44,13 @@ def verify_connection(base, invite_code, client_id, verify=True):
         timeout=10, verify=verify)
     usage.raise_for_status()
     return service, token_payload, manifest.json(), usage.json()
+
+
+def fetch_usage(base, access_token, verify=True):
+    """Read the current account usage with an existing access token."""
+    response = requests.get(
+        base.rstrip('/') + '/test/usage',
+        headers={'Authorization': 'Bearer ' + str(access_token or '')},
+        timeout=10, verify=verify)
+    response.raise_for_status()
+    return response.json()
