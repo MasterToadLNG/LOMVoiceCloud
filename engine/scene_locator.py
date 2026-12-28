@@ -12,6 +12,7 @@ import text_normalizer
 
 EQUIVALENT_LOOKAHEAD_ROWS = 8
 MIN_EQUIVALENT_LOOKAHEAD_ROWS = 4
+PREFIX_TEXT_MIN_RATIO = 0.90
 
 
 def script_family(name):
@@ -175,10 +176,36 @@ class SceneLocator:
         exact = self.by_text.get(text) or []
         if exact:
             return exact, True
-        spots = (self.by_pfx.get(text[:8])
-                 or self.by_pfx.get(text[:6])
-                 or self.by_pfx.get(text[:4]) or [])
-        return spots, False
+        candidates = []
+        seen = set()
+        for length in (8, 6, 4):
+            for spot in self.by_pfx.get(text[:length]) or []:
+                key = (str(spot.get('s') or ''), int(spot.get('i') or 0))
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append(spot)
+        target = self._canonical_text(text)
+        scored = []
+        for spot in candidates:
+            candidate = self._canonical_text(self._text_at(
+                spot.get('s') or '', int(spot.get('i') or 0)))
+            if not candidate or not target:
+                continue
+            ratio = (
+                1.0 if candidate == target
+                else difflib.SequenceMatcher(
+                    None, target, candidate).ratio()
+            )
+            if ratio >= PREFIX_TEXT_MIN_RATIO:
+                scored.append((ratio, spot))
+        if not scored:
+            return [], False
+        best = max(score for score, _spot in scored)
+        return [
+            spot for score, spot in scored
+            if abs(score - best) < 1e-9
+        ], False
 
     def _text_at(self, script, index, fallback=''):
         for row_index, _speaker, text in self.by_script.get(script) or []:

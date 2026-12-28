@@ -105,6 +105,8 @@ def public_line_event(snapshot):
         'take_revision': int(snapshot.get('take_revision') or 0),
         'estimated_credits': float(
             snapshot.get('estimated_credits') or 0.0),
+        'content_scope': str(
+            snapshot.get('content_scope') or 'official'),
         'can_regenerate_personal': bool(
             snapshot.get('can_regenerate_personal')),
     }

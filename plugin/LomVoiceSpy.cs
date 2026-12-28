@@ -14,10 +14,10 @@ using UnityEngine;
 
 namespace LomVoice
 {
-    [BepInPlugin("com.lom.voicespy", "LOM Voice Spy", "0.1.7")]
+    [BepInPlugin("com.lom.voicespy", "LOM Voice Spy", "0.1.8")]
     public class VoiceSpy : BaseUnityPlugin
     {
-        const string PluginVersion = "0.1.7";
+        const string PluginVersion = "0.1.8";
         static readonly object _lock = new object();
         static readonly Queue<string> _queue = new Queue<string>();
         static readonly AutoResetEvent _signal = new AutoResetEvent(false);
@@ -1639,6 +1639,31 @@ namespace LomVoice
             try
             {
                 if (dlg == null) return "";
+                // HRS 等剧情 MOD 会先 setcharacter，再通过 SetCharacterName
+                // 临时显示别名、群体名或占位名。配音身份必须优先取画面
+                // 上实际显示的说话人，底层 SpeakingCharacter 只作回退。
+                if (_nameTextField == null)
+                {
+                    _nameTextField = dlg.GetType().GetField(
+                        "nameText",
+                        BindingFlags.Public | BindingFlags.NonPublic
+                        | BindingFlags.Instance);
+                }
+                if (_nameTextField != null)
+                {
+                    object t = _nameTextField.GetValue(dlg);
+                    if (t != null)
+                    {
+                        PropertyInfo p = t.GetType().GetProperty(
+                            "text",
+                            BindingFlags.Public | BindingFlags.Instance);
+                        if (p != null)
+                        {
+                            string shown = p.GetValue(t, null) as string;
+                            if (!string.IsNullOrEmpty(shown)) return shown.Trim();
+                        }
+                    }
+                }
                 if (_speakingProp == null)
                 {
                     _speakingProp = dlg.GetType().GetProperty("SpeakingCharacter", BindingFlags.Public | BindingFlags.Instance);
@@ -1654,23 +1679,6 @@ namespace LomVoice
                     {
                         string n = _charNameProp.GetValue(ch, null) as string;
                         if (!string.IsNullOrEmpty(n)) return n.Trim();
-                    }
-                }
-                if (_nameTextField == null)
-                {
-                    _nameTextField = dlg.GetType().GetField("nameText", BindingFlags.Public | BindingFlags.Instance);
-                }
-                if (_nameTextField != null)
-                {
-                    object t = _nameTextField.GetValue(dlg);
-                    if (t != null)
-                    {
-                        PropertyInfo p = t.GetType().GetProperty("text", BindingFlags.Public | BindingFlags.Instance);
-                        if (p != null)
-                        {
-                            string n2 = p.GetValue(t, null) as string;
-                            if (!string.IsNullOrEmpty(n2)) return n2.Trim();
-                        }
                     }
                 }
             }

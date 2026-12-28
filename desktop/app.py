@@ -34,7 +34,7 @@ import compatibility_matrix
 import maintenance_metrics
 import localization
 import ui_theme
-from gateway_client import InviteCodeError, verify_connection
+from gateway_client import InviteCodeError, fetch_usage, verify_connection
 import user_voice
 import user_credit_meter
 import plugin_install
@@ -54,6 +54,8 @@ messagebox = localization.LocalizedMessageBox(
 BREEZE_INVITE_URL = 'https://breezeblue.ai/zh?code=JLANPM'
 STEAM_GAME_APP_ID = '1859910'
 QQ_FEEDBACK_GROUP = '432210965'
+MOD_CREDIT_REFRESH_MS = 5000
+MOD_CREDIT_REFRESH_MIN_INTERVAL = 1.0
 PAID_PLAN_OFFERS = (
     {
         'tier': 'free',
@@ -378,6 +380,14 @@ def log_invite_usage(usage):
         expires_at=int(usage.get('invite_expires_at') or 0))
 
 
+def mod_credit_text(usage):
+    """Return the MOD-credit label when the usage payload contains a balance."""
+    usage = usage or {}
+    if usage.get('mod_credits_balance') is None:
+        return None
+    return 'MOD 积分：%.2f' % float(usage.get('mod_credits_balance') or 0.0)
+
+
 def build_voice_command(python_executable, live_tts_path, output_device):
     command = [
         str(python_executable), '-u', str(live_tts_path),
@@ -559,6 +569,8 @@ class VoiceApp:
         self._speed_save_after = None
         self.auto_play_var = tk.BooleanVar(
             value=runtime_paths.auto_play_enabled())
+        self.mod_prefetch_var = tk.BooleanVar(
+            value=runtime_paths.mod_prefetch_enabled())
         self.runtime_var = self._ui_var(value='请选择游戏目录')
         self.compatibility_var = self._ui_var(
             value='兼容矩阵：等待选择游戏目录')
@@ -577,6 +589,9 @@ class VoiceApp:
             value='客户端版本：%s' % self.product_version)
         self.available_release = {}
         self.update_token = ''
+        self.access_token = ''
+        self._mod_credit_refresh_busy = False
+        self._mod_credit_last_refresh = 0.0
         self.update_version = ''
         self.updating = False
         self.use_user_voice_var = tk.BooleanVar(
@@ -624,6 +639,7 @@ class VoiceApp:
         self._refresh_maintenance_status()
         self.root.after(100, self._poll_log)
         self.root.after(300, self._ensure_tunnel)
+        self.root.after(MOD_CREDIT_REFRESH_MS, self._poll_mod_credits)
         self.root.protocol('WM_DELETE_WINDOW', self._close)
         self._refresh_status()
 
@@ -965,6 +981,11 @@ class VoiceApp:
             variable=self.auto_play_var,
             command=self._toggle_auto_play)
         self.auto_play_check.pack(anchor='w', pady=(7, 0))
+        self.mod_prefetch_check = ttk.Checkbutton(
+            status,
+            text='允许非原版剧情预读（消耗 MOD credits）',
+            variable=self.mod_prefetch_var)
+        self.mod_prefetch_check.pack(anchor='w', pady=(4, 0))
         controls = ttk.Frame(status, style='Card.TFrame')
         controls.pack(fill='x', pady=(8, 0))
         self.start_button = ttk.Button(
@@ -1462,6 +1483,9 @@ class VoiceApp:
                     self._cache_counts, event.get('source'))
                 self.cache_status_var.set(cache_status_text(
                     event.get('source'), self._cache_counts))
+                if (event.get('content_scope') == 'mod'
+                        and event.get('source') == 'cloud'):
+                    self._request_mod_credit_refresh()
             self._update_current_line_actions()
             return
         if event_type == 'regenerate_started':
@@ -2177,6 +2201,7 @@ class VoiceApp:
                 min(runtime_paths.MAX_PLAYBACK_SPEED,
                     round(float(self.playback_speed_var.get()), 2))),
             'auto_play_enabled': bool(self.auto_play_var.get()),
+            'mod_prefetch_enabled': bool(self.mod_prefetch_var.get()),
         }
         entered_key = self.user_key_var.get().strip()
         if entered_key:
@@ -2612,9 +2637,13 @@ class VoiceApp:
             self.log_queue.put('[UI] 连接失败：%s' % exc)
 
     def _verify_connection(self, base, invite_code):
-        return verify_connection(
+        result = verify_connection(
             base, invite_code, self.client_id,
             verify=self.gateway_verify)
+        token_payload = result[1] if isinstance(result, tuple) else {}
+        self.access_token = str(
+            (token_payload or {}).get('access_token') or '')
+        return result
 
     def _check_product_update(self, base, token):
         if not self.product_mode or not token:
@@ -2801,11 +2830,67 @@ class VoiceApp:
         else:
             self.validity_var.set(format_invite_validity(
                 usage.get('invite_expires_at') or 0))
-        mod_var = getattr(self, 'mod_credit_var', None)
-        if mod_var is not None and usage.get('mod_credits_balance') is not None:
-            mod_var.set('MOD 积分：%.2f' % float(
-                usage.get('mod_credits_balance') or 0.0))
+        self._apply_mod_credit_balance(usage)
         log_invite_usage(dict(usage, plan_name=plan_name))
+
+    def _apply_mod_credit_balance(self, usage):
+        mod_var = getattr(self, 'mod_credit_var', None)
+        text = mod_credit_text(usage)
+        if mod_var is not None and text is not None:
+            mod_var.set(text)
+
+    def _poll_mod_credits(self):
+        try:
+            self._request_mod_credit_refresh()
+        finally:
+            try:
+                self.root.after(
+                    MOD_CREDIT_REFRESH_MS, self._poll_mod_credits)
+            except tk.TclError:
+                pass
+
+    def _request_mod_credit_refresh(self, force=False):
+        """Refresh MOD credits without blocking the Tk event loop."""
+        if getattr(self, '_mod_credit_refresh_busy', False):
+            return False
+        token = str(getattr(self, 'access_token', '') or '')
+        process = getattr(self, 'process', None)
+        if not token or process is None:
+            return False
+        try:
+            if process.poll() is not None:
+                return False
+        except Exception:
+            return False
+        base = str(self.gateway_var.get() or '').strip().rstrip('/')
+        if not base:
+            return False
+        now = time.monotonic()
+        last = float(getattr(self, '_mod_credit_last_refresh', 0.0) or 0.0)
+        if not force and now - last < MOD_CREDIT_REFRESH_MIN_INTERVAL:
+            return False
+        self._mod_credit_refresh_busy = True
+        self._mod_credit_last_refresh = now
+        threading.Thread(
+            target=self._refresh_mod_credits_worker,
+            args=(base, token),
+            daemon=True).start()
+        return True
+
+    def _refresh_mod_credits_worker(self, base, token):
+        try:
+            usage = fetch_usage(
+                base, token, verify=self.gateway_verify)
+        except Exception:
+            return
+        finally:
+            self._mod_credit_refresh_busy = False
+        try:
+            self.root.after(
+                0, lambda payload=usage:
+                self._apply_mod_credit_balance(payload))
+        except (tk.TclError, RuntimeError):
+            pass
 
     def _ui_status(self, text):
         self.root.after(0, lambda: self.status_var.set(text))
@@ -2981,6 +3066,7 @@ class VoiceApp:
                 if isinstance(item, tuple) and item[0] == '__EXIT__':
                     self._append_log('[UI] 配音进程已退出，代码=%s' % item[1])
                     self.process = None
+                    self.access_token = ''
                     self._refresh_maintenance_status()
                     self.start_button.configure(state='normal')
                     self.stop_button.configure(state='disabled')

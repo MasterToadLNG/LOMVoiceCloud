@@ -10,6 +10,7 @@ voice_settings 变化后继续播放旧音频。
 """
 import hashlib
 import json
+import re
 
 from audio_bank import norm_text
 from breeze_cloud import split_tts_chunks
@@ -121,6 +122,11 @@ def record_ok(hit, voice_id='', text='', chunk_version=0, label='',
     rec = hit[1]
     actual_role = rec.get('oid') or ''
     if expected_role_id and actual_role and actual_role != expected_role_id:
+        return False
+    expected_text = re.sub(r'\s+', '', norm_text(str(text or '')))
+    actual_text = re.sub(
+        r'\s+', '', norm_text(str(rec.get('t') or '')))
+    if expected_text and actual_text and expected_text != actual_text:
         return False
     if expected_generation_tag:
         actual_tag = rec.get('generation_tag') or ''

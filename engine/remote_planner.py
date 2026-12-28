@@ -17,13 +17,15 @@ CLIENT_CAPABILITIES = ['official_context_v2']
 
 class RemotePlanner:
     def __init__(self, gateway_engine, local_planner, user_voice_matches=None,
-                 user_account_fingerprint='', strict=False):
+                 user_account_fingerprint='', strict=False,
+                 allow_mod_prefetch=False):
         self.gateway = gateway_engine
         self.local = local_planner
         self.user_voice_matches = user_voice_matches or {}
         self.user_account_fingerprint = str(
             user_account_fingerprint or '')
         self.strict = bool(strict)
+        self.allow_mod_prefetch = bool(allow_mod_prefetch)
         self._cache = OrderedDict()
         self._cache_lock = threading.Lock()
         # Keep repeated identical events cheap while allowing an official
@@ -86,6 +88,8 @@ class RemotePlanner:
             'resolved_index': (
                 -1 if resolved_index is None else int(resolved_index)),
             'purpose': str(purpose or 'realtime'),
+            'mod_prefetch_opt_in': bool(
+                self.allow_mod_prefetch and purpose == 'prefetch'),
             'speech_text_source': speech_text_source,
             'lookup_text': lookup_text,
             'script_variant': source_script_variant,
@@ -186,7 +190,10 @@ class RemotePlanner:
         if method is None:
             return None
         try:
-            return method(payload)
+            request = dict(payload or {})
+            request['mod_prefetch_opt_in'] = bool(
+                self.allow_mod_prefetch)
+            return method(request)
         except Exception:
             if self.strict:
                 return None
@@ -201,7 +208,10 @@ class RemotePlanner:
             self._session_plan_supported = False
             return None
         try:
-            result = method(payload)
+            request = dict(payload or {})
+            request['mod_prefetch_opt_in'] = bool(
+                self.allow_mod_prefetch)
+            result = method(request)
         except Exception as exc:
             if getattr(exc, 'status_code', None) in (404, 405):
                 self._session_plan_supported = False

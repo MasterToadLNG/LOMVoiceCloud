@@ -176,6 +176,17 @@ def auto_play_enabled():
         '1', 'true', 'yes', 'on')
 
 
+def mod_prefetch_enabled():
+    """Return whether the user explicitly allowed paid MOD prefetch."""
+    value = os.environ.get('HUOXIA_MOD_PREFETCH')
+    if value is None:
+        value = load_config().get('mod_prefetch_enabled', False)
+    if isinstance(value, bool):
+        return value
+    return str(value or '').strip().lower() in (
+        '1', 'true', 'yes', 'on')
+
+
 def product_info():
     """Read build-time product metadata shipped beside the app."""
     candidates = [
