@@ -7,6 +7,10 @@ class InviteCodeError(RuntimeError):
     pass
 
 
+class FriendInviteError(RuntimeError):
+    pass
+
+
 def verify_connection(base, invite_code, client_id, verify=True):
     health = requests.get(base + '/health', timeout=8, verify=verify)
     health.raise_for_status()
@@ -52,5 +56,22 @@ def fetch_usage(base, access_token, verify=True):
         base.rstrip('/') + '/test/usage',
         headers={'Authorization': 'Bearer ' + str(access_token or '')},
         timeout=10, verify=verify)
+    response.raise_for_status()
+    return response.json()
+
+
+def issue_friend_invite(base, access_token, verify=True):
+    """Claim one unused supporter friend code for the current account."""
+    response = requests.post(
+        base.rstrip('/') + '/test/friend-invites/issue',
+        headers={'Authorization': 'Bearer ' + str(access_token or '')},
+        timeout=15, verify=verify)
+    if response.status_code == 404:
+        detail = ''
+        try:
+            detail = response.json().get('detail') or ''
+        except Exception:
+            pass
+        raise FriendInviteError(detail or '暂无可用好友邀请码')
     response.raise_for_status()
     return response.json()

@@ -34,7 +34,13 @@ import compatibility_matrix
 import maintenance_metrics
 import localization
 import ui_theme
-from gateway_client import InviteCodeError, fetch_usage, verify_connection
+from gateway_client import (
+    FriendInviteError,
+    InviteCodeError,
+    fetch_usage,
+    issue_friend_invite,
+    verify_connection,
+)
 import user_voice
 import user_credit_meter
 import plugin_install
@@ -44,6 +50,25 @@ import single_instance
 import updater
 import audio_player
 import project_info as project_info_content
+from ui_helpers import (
+    USER_LOG_ERROR_MARKERS,
+    USER_LOG_MARKERS,
+    build_control_command,
+    build_voice_command,
+    cache_source_key,
+    cache_status_text,
+    connection_status_text,
+    current_line_action_text,
+    empty_cache_counts,
+    format_invite_validity,
+    format_friend_invite_result,
+    format_playback_speed,
+    format_user_credit_status,
+    mod_credit_text,
+    update_cache_counts,
+    user_visible_log,
+    version_tuple,
+)
 
 
 _current_ui_language = localization.DEFAULT_LANGUAGE
@@ -250,61 +275,6 @@ def request_credit_package_link(
     }
 
 
-def format_invite_validity(expires_at, now=None, label='邀请码'):
-    try:
-        expires_at = int(expires_at or 0)
-    except (TypeError, ValueError):
-        expires_at = 0
-    if not expires_at:
-        return '%s有效期：永久' % label
-    current = time.time() if now is None else float(now)
-    remaining = max(0, expires_at - current)
-    if remaining >= 86400:
-        remaining_text = '剩余%d天%d小时' % (
-            int(remaining // 86400), int((remaining % 86400) // 3600))
-    elif remaining >= 3600:
-        remaining_text = '剩余%d小时%d分' % (
-            int(remaining // 3600), int((remaining % 3600) // 60))
-    elif remaining >= 60:
-        remaining_text = '剩余%d分' % int(remaining // 60)
-    else:
-        remaining_text = '剩余不足1分钟'
-    expire_text = datetime.fromtimestamp(expires_at).strftime(
-        '%Y-%m-%d %H:%M')
-    return '%s有效期：至 %s（%s）' % (
-        label, expire_text, remaining_text)
-
-
-def format_user_credit_status(status):
-    status = status or {}
-    if not status:
-        return '个人音色积分：未启用'
-    prefix = (
-        '个人音色积分（上次会话）：'
-        if status.get('finished') else '个人音色积分：')
-    return prefix + user_credit_meter.format_snapshot(status)
-
-
-def version_tuple(value):
-    parts = []
-    for part in str(value or '').replace('-', '.').split('.'):
-        digits = ''.join(char for char in part if char.isdigit())
-        if not digits:
-            break
-        parts.append(int(digits))
-    while len(parts) < 3:
-        parts.append(0)
-    return tuple(parts[:3])
-
-
-USER_LOG_MARKERS = (
-    '▶ 当前台词：',
-    '[预读生成]',
-    '[重新生成]',
-    '[问题标记]',
-)
-
-
 def steam_launch_url(app_id=STEAM_GAME_APP_ID):
     return 'steam://rungameid/%s' % app_id
 
@@ -317,42 +287,6 @@ def launch_game_via_steam(app_id=STEAM_GAME_APP_ID):
     if webbrowser.open(url, new=2):
         return url
     raise OSError('无法调用 Steam 启动协议')
-USER_LOG_ERROR_MARKERS = (
-    '[未匹配]',
-    '[启动失败]',
-    '[预读入库失败]',
-    '[缓存播放失败]',
-    '[音色重试失败]',
-    '[警告]',
-    '失败',
-    '错误',
-    '异常',
-    '未加载插件',
-    '[UI] 配音进程已退出',
-    'Traceback (most recent call last)',
-)
-
-
-def user_visible_log(text):
-    """Return concise user-facing runtime output, or ``None`` to hide it."""
-    value = str(text or '').rstrip()
-    stripped = value.lstrip()
-    if not stripped:
-        return None
-    for marker in USER_LOG_MARKERS:
-        position = stripped.find(marker)
-        if position >= 0:
-            return stripped[position:]
-    if any(marker in stripped for marker in USER_LOG_ERROR_MARKERS):
-        return stripped
-    return None
-
-
-def connection_status_text(provider, slot_count, has_invite=True):
-    """User-facing connection state without internal manifest diagnostics."""
-    access = '邀请码有效' if has_invite else '公开账号'
-    return '已连接 | %s | provider=%s | 云端槽位=%d' % (
-        access, str(provider or ''), int(slot_count or 0))
 
 
 def log_connection_manifest(provider, slot_count, manifest, sync_error=''):
@@ -380,59 +314,6 @@ def log_invite_usage(usage):
         expires_at=int(usage.get('invite_expires_at') or 0))
 
 
-def mod_credit_text(usage):
-    """Return the MOD-credit label when the usage payload contains a balance."""
-    usage = usage or {}
-    if usage.get('mod_credits_balance') is None:
-        return None
-    return 'MOD 积分：%.2f' % float(usage.get('mod_credits_balance') or 0.0)
-
-
-def build_voice_command(python_executable, live_tts_path, output_device):
-    command = [
-        str(python_executable), '-u', str(live_tts_path),
-        '--no-color',
-        '--output-device', str(output_device or ''),
-        '--prefetch-branches', '1',
-        '--prefetch-branch-lines', '1',
-        '--prefetch-branch-tail-lines', '4',
-        '--prefetch-branch-budget', '30',
-    ]
-    return command
-
-
-def build_control_command(action, command_id, snapshot_id=0,
-                          reason='', note=''):
-    """Build a compact JSON command for the live_tts control channel."""
-    payload = {
-        'id': str(command_id or ''),
-        'action': str(action or ''),
-        'snapshot_id': int(snapshot_id or 0),
-    }
-    if action == 'report_problem':
-        payload['reason'] = str(reason or '')
-        payload['note'] = str(note or '')
-    return json.dumps(
-        payload, ensure_ascii=True, separators=(',', ':'))
-
-
-def current_line_action_text(event, running=True, regenerating=False,
-                             reporting=False):
-    """Describe the available actions for the current realtime line."""
-    if not running:
-        return '当前台词：等待配音进程'
-    if regenerating:
-        return '当前台词：正在重新生成个人音色...'
-    if reporting:
-        return '当前台词：正在提交问题标记...'
-    event = event or {}
-    if not event.get('id'):
-        return '当前台词：等待台词播放'
-    if event.get('can_regenerate_personal'):
-        return '当前台词：个人音色，可本地重新生成'
-    return '当前台词：云端声线，仅维护者可重新生成'
-
-
 class LocalizedStringVar(tk.StringVar):
     """Tk StringVar that keeps a source string and localizes its display."""
 
@@ -451,62 +332,6 @@ class LocalizedStringVar(tk.StringVar):
 
     def refresh_language(self):
         super().set(self._translator(self._source_value))
-
-
-def empty_cache_counts():
-    return {
-        'local_cache': 0,
-        'gateway_cache': 0,
-        'cloud_generated': 0,
-        'personal': 0,
-    }
-
-
-def cache_source_key(source):
-    return {
-        'local-cache': 'local_cache',
-        'user-cache': 'personal',
-        'gateway-cache': 'gateway_cache',
-        'cloud': 'cloud_generated',
-        'user-voice': 'personal',
-    }.get(str(source or ''), '')
-
-
-def update_cache_counts(counts, source):
-    result = dict(empty_cache_counts())
-    result.update(counts or {})
-    key = cache_source_key(source)
-    if key:
-        result[key] = int(result.get(key) or 0) + 1
-    return result
-
-
-def cache_status_text(source, counts=None):
-    labels = {
-        'local-cache': '本地缓存',
-        'user-cache': '个人音色本地缓存',
-        'gateway-cache': '云端共享缓存',
-        'cloud': '云端新生成',
-        'user-voice': '个人音色新生成',
-    }
-    counts = counts or empty_cache_counts()
-    current = labels.get(str(source or ''), '等待配音')
-    return (
-        '缓存状态：%s｜本会话：本地 %d · 云端共享 %d · 云端新生成 %d · '
-        '个人音色 %d'
-        % (
-            current,
-            int(counts.get('local_cache') or 0),
-            int(counts.get('gateway_cache') or 0),
-            int(counts.get('cloud_generated') or 0),
-            int(counts.get('personal') or 0),
-        )
-    )
-
-
-def format_playback_speed(speed):
-    value = round(float(speed or 1.0), 2)
-    return '整体播放语速：%.2fx（下一句生效）' % value
 
 
 class VoiceApp:
@@ -579,7 +404,10 @@ class VoiceApp:
         self.mod_credit_var = self._ui_var(value='MOD 积分：未验证')
         self.purchase_status_var = self._ui_var(
             value='购买后复制爱发电自动回复的激活码，在“接入与运行”页兑换')
+        self.friend_invite_status_var = self._ui_var(
+            value='好友邀请码：使用已兑换的支持者激活码并完成连接后领取')
         self.opening_purchase = False
+        self.issuing_friend_invite = False
         self.cache_status_var = self._ui_var(
             value=cache_status_text('', self._cache_counts))
         self.maintenance_var = self._ui_var(value='维护观测：尚未读取')
@@ -1132,6 +960,18 @@ class VoiceApp:
         ttk.Label(
             paid_intro, textvariable=self.purchase_status_var,
             style='CardMuted.TLabel').pack(anchor='w', pady=(2, 0))
+        friend_invite_row = ttk.Frame(
+            paid_intro, style='Card.TFrame')
+        friend_invite_row.pack(fill='x', pady=(8, 0))
+        self.friend_invite_button = ttk.Button(
+            friend_invite_row, text='领取月付好友邀请码',
+            command=self._issue_friend_invite)
+        self.friend_invite_button.pack(side='left')
+        ttk.Label(
+            friend_invite_row, textvariable=self.friend_invite_status_var,
+            style='CardMuted.TLabel', justify='left',
+            wraplength=760).pack(
+                side='left', fill='x', expand=True, padx=(10, 0))
 
         paid_cards = ttk.Frame(paid_page)
         paid_cards.grid(row=1, column=0, sticky='nsew')
@@ -1647,6 +1487,83 @@ class VoiceApp:
         self._set_purchase_buttons('normal')
         self.purchase_status_var.set('暂时无法创建购买链接')
         messagebox.showerror('无法获取付费版', message)
+
+    def _issue_friend_invite(self):
+        if self.issuing_friend_invite:
+            return
+        base = self.gateway_var.get().strip().rstrip('/')
+        if not base:
+            messagebox.showerror(
+                '无法领取好友邀请码', '服务地址尚未配置，请先完成连接测试。')
+            return
+        self.issuing_friend_invite = True
+        self.friend_invite_button.configure(state='disabled')
+        self.friend_invite_status_var.set('好友邀请码：正在领取...')
+        threading.Thread(
+            target=self._issue_friend_invite_worker,
+            args=(base, self.invite_var.get().strip()),
+            daemon=True).start()
+
+    def _issue_friend_invite_worker(self, base, invite_code):
+        try:
+            _service, token_payload, _manifest, _usage = (
+                self._verify_connection(base, invite_code))
+            result = issue_friend_invite(
+                base, token_payload.get('access_token') or '',
+                verify=self.gateway_verify)
+        except FriendInviteError as exc:
+            message = str(exc)[:160]
+            self.root.after(
+                0, lambda text=message:
+                self._finish_friend_invite_error(text, no_quota=True))
+            return
+        except Exception as exc:
+            message = str(exc)[:160]
+            self.root.after(
+                0, lambda text=message:
+                self._finish_friend_invite_error(text, no_quota=False))
+            return
+        self.root.after(
+            0, lambda payload=result:
+            self._finish_friend_invite(payload))
+
+    def _finish_friend_invite_error(self, message, no_quota=False):
+        self.issuing_friend_invite = False
+        self.friend_invite_button.configure(state='normal')
+        self.friend_invite_status_var.set(
+            '好友邀请码：暂无可领取额度（需先兑换月付主激活码）'
+            if no_quota else '好友邀请码：领取失败，请稍后重试')
+        messagebox.showinfo('好友邀请码', message)
+
+    def _finish_friend_invite(self, payload):
+        self.issuing_friend_invite = False
+        remaining = (payload or {}).get('remaining_friend_invites')
+        self.friend_invite_button.configure(
+            state=('normal' if remaining is None or int(remaining) > 0
+                   else 'disabled'))
+        text = format_friend_invite_result(payload)
+        code = str((payload or {}).get('code') or '').strip()
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(code)
+            self.root.update_idletasks()
+        except tk.TclError:
+            pass
+        if remaining is None:
+            status = '好友邀请码已领取并复制到剪贴板（仅显示一次，请妥善保存）'
+        elif int(remaining) > 0:
+            status = '好友邀请码已领取并复制；本月还可再领取 %d 张' % int(
+                remaining)
+        else:
+            status = '好友邀请码已领取并复制到剪贴板（当前额度已全部领取）'
+        self.friend_invite_status_var.set(status)
+        app_log.event(
+            'ui', 'friend_invite_issued',
+            access_hours=int((payload or {}).get('access_hours') or 0),
+            mod_credits_grant=float(
+                (payload or {}).get('mod_credits_grant') or 0.0))
+        messagebox.showinfo(
+            '好友邀请码', text + '\n\n邀请码已复制到剪贴板。')
 
     def _finish_paid_plan_open(self, result):
         self.opening_purchase = False
@@ -2831,6 +2748,26 @@ class VoiceApp:
             self.validity_var.set(format_invite_validity(
                 usage.get('invite_expires_at') or 0))
         self._apply_mod_credit_balance(usage)
+        if 'friend_invites_available' in usage:
+            available = max(
+                0, int(usage.get('friend_invites_available') or 0))
+            issued = max(0, int(usage.get('friend_invites_issued') or 0))
+            button = getattr(self, 'friend_invite_button', None)
+            if available > 0:
+                if button is not None:
+                    button.configure(state='normal')
+                self.friend_invite_status_var.set(
+                    '好友邀请码：可领取 %d 张，点击左侧按钮获取' % available)
+            elif issued > 0:
+                if button is not None:
+                    button.configure(state='disabled')
+                self.friend_invite_status_var.set(
+                    '好友邀请码：当前额度已领取（邀请码仅显示一次）')
+            else:
+                if button is not None:
+                    button.configure(state='disabled')
+                self.friend_invite_status_var.set(
+                    '好友邀请码：暂无可领取额度（需先兑换月付主激活码）')
         log_invite_usage(dict(usage, plan_name=plan_name))
 
     def _apply_mod_credit_balance(self, usage):
