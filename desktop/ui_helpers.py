@@ -56,6 +56,7 @@ def version_tuple(value):
 
 USER_LOG_MARKERS = (
     '▶ 当前台词：',
+    '[已启动]',
     '[预读生成]',
     '[重新生成]',
     '[问题标记]',

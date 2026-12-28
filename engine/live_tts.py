@@ -3830,6 +3830,7 @@ def main():
     hb = {'t': time.time()}
     bad_lines = {'n': 0}
     print('监听 %s（Ctrl+C 停止）' % LINES, flush=True)
+    print('[已启动] 配音进程已启动并开始监听。', flush=True)
 
     try:
         while True:
