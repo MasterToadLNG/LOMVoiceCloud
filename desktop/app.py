@@ -45,6 +45,7 @@ import user_voice
 import user_credit_meter
 import plugin_install
 import bepinex_install
+import game_path
 import diagnostics
 import single_instance
 import updater
@@ -2278,6 +2279,9 @@ class VoiceApp:
             title=self._localize('选择活侠传游戏目录'))
         if path:
             self.game_var.set(path)
+            issue = game_path.path_error(path)
+            if issue:
+                messagebox.showwarning('游戏路径不支持', issue)
             self._refresh_runtime_status()
 
     def _refresh_runtime_status(self):
@@ -2285,6 +2289,14 @@ class VoiceApp:
         if not self._game_valid():
             self.runtime_var.set('请选择游戏目录')
             self.compatibility_var.set('兼容矩阵：等待选择游戏目录')
+            self._set_widget_text(
+                self.runtime_button, '安装运行组件')
+            self.runtime_button.configure(state='disabled')
+            return
+        issue = game_path.path_error(game)
+        if issue:
+            self.runtime_var.set('游戏路径含中文，请移至纯英文路径')
+            self.compatibility_var.set('兼容矩阵：路径不符合要求')
             self._set_widget_text(
                 self.runtime_button, '安装运行组件')
             self.runtime_button.configure(state='disabled')
@@ -2849,6 +2861,10 @@ class VoiceApp:
                 '游戏目录无效',
                 '请先选择包含 Mortal.exe 的游戏目录。')
             return
+        issue = game_path.path_error(self.game_var.get().strip())
+        if issue:
+            messagebox.showerror('游戏路径不支持', issue)
+            return
         if not self._ensure_plugin_installed():
             return
         if not self._save():
@@ -3047,6 +3063,10 @@ class VoiceApp:
         if not exe.is_file():
             messagebox.showerror('游戏目录无效', '找不到：%s' % exe)
             return
+        issue = game_path.path_error(game)
+        if issue:
+            messagebox.showerror('游戏路径不支持', issue)
+            return
         if plugin_install.is_game_running():
             messagebox.showinfo(
                 '游戏正在运行',
@@ -3112,9 +3132,12 @@ class VoiceApp:
 
     def _refresh_status(self):
         if self.process is None or self.process.poll() is not None:
+            game = self.game_var.get().strip()
+            path_ready = bool(game) and not game_path.path_error(game)
             start_state = (
                 'disabled' if self.validating
-                else ('normal' if self._game_valid() else 'disabled'))
+                else ('normal' if self._game_valid() and path_ready
+                      else 'disabled'))
             self.start_button.configure(
                 state=start_state)
             self.stop_button.configure(state='disabled')
