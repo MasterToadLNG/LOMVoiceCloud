@@ -29,6 +29,10 @@ def _validate_game_dir(path):
         raise SystemExit('游戏目录不存在：%s' % path)
     if not (path / 'Mortal.exe').is_file():
         raise SystemExit('目录中找不到 Mortal.exe：%s' % path)
+    if not str(path).isascii():
+        raise SystemExit(
+            'BepInEx 5 无法可靠加载包含中文或其他非英文字符的游戏路径，'
+            '请把游戏移动到纯英文路径后重试：%s' % path)
     return path
 
 

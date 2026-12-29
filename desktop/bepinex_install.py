@@ -359,6 +359,10 @@ def install_runtime(app_root, game_dir, user_root):
     game_dir = Path(game_dir).resolve()
     if not (game_dir / 'Mortal.exe').is_file():
         raise BepInExInstallError('游戏目录无效：%s' % game_dir)
+    if not str(game_dir).isascii():
+        raise BepInExInstallError(
+            'BepInEx 5 无法可靠加载包含中文或其他非英文字符的游戏路径，'
+            '请将游戏移动到纯英文路径后重试：%s' % game_dir)
     current_runtime = detect_runtime(game_dir)
     if current_runtime.get('runtime_kind') == 'bepinex6':
         raise BepInExInstallError(
