@@ -77,7 +77,7 @@ class AudioBank:
     def remove(self, speaker, text, style=''):
         """删除某句的音频与索引（用于模型无法稳定生成的句子）。"""
         key = make_key(speaker, text, style)
-        item = self.store.get(key, touch=False)
+        item = self.store.get(key)
         if item:
             path = os.path.join(AUDIO_DIR, item['f'])
             try:
