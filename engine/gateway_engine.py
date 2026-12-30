@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Cloud gateway client with a CloudEngine-compatible interface."""
+import base64
 import io
 import json
 import os
@@ -103,8 +104,14 @@ class GatewayEngine:
         self.backoff_cap = max(
             self.backoff_base, float(backoff_cap or 60.0))
         self._backoff_lock = threading.Lock()
-        self._backoff_until = 0.0
-        self._backoff_streak = 0
+        self._backoff_until = {
+            'realtime': 0.0,
+            'prefetch': 0.0,
+        }
+        self._backoff_streak = {
+            'realtime': 0,
+            'prefetch': 0,
+        }
         if verify is not None:
             self.session.verify = verify
         self._token = ''
@@ -192,10 +199,51 @@ class GatewayEngine:
             self.base_url,
             product_mode=runtime_paths.product_mode())
 
-    def _wait_for_backoff(self):
+    @staticmethod
+    def _normalize_request_scope(value):
+        return (
+            'prefetch'
+            if str(value or '').strip().lower() == 'prefetch'
+            else 'realtime')
+
+    @staticmethod
+    def _payload_request_scope(payload):
+        value = (payload or {}).get('purpose') if isinstance(
+            payload, dict) else ''
+        return GatewayEngine._normalize_request_scope(value)
+
+    @staticmethod
+    def _ticket_request_scope(ticket):
+        """Read the scheduling hint only; the server still verifies the ticket."""
+        text = str(ticket or '').strip()
+        if not text or '.' not in text:
+            return 'realtime'
+        try:
+            body = text.split('.', 1)[0]
+            raw = base64.urlsafe_b64decode(
+                (body + '=' * (-len(body) % 4)).encode('ascii'))
+            claims = json.loads(raw.decode('utf-8'))
+            return GatewayEngine._normalize_request_scope(
+                (claims or {}).get('purpose'))
+        except Exception:
+            return 'realtime'
+
+    def _backoff_delay(self, request_scope='realtime'):
+        scope = self._normalize_request_scope(request_scope)
+        now = time.time()
+        with self._backoff_lock:
+            delay = float(
+                self._backoff_until.get(scope, 0.0) or 0.0) - now
+            if scope == 'prefetch':
+                # Background work always yields while realtime is backing off.
+                realtime_delay = float(
+                    self._backoff_until.get('realtime', 0.0) or 0.0) - now
+                delay = max(delay, realtime_delay)
+        return max(0.0, delay)
+
+    def _wait_for_backoff(self, request_scope='realtime'):
         while True:
-            with self._backoff_lock:
-                delay = self._backoff_until - time.time()
+            delay = self._backoff_delay(request_scope)
             if delay <= 0:
                 return
             time.sleep(delay)
@@ -210,39 +258,43 @@ class GatewayEngine:
         except ValueError:
             return None
 
-    def _note_response(self, response):
+    def _note_response(self, response, request_scope='realtime'):
         status = int(getattr(response, 'status_code', 0) or 0)
         now = time.time()
+        scope = self._normalize_request_scope(request_scope)
         with self._backoff_lock:
             if status in (429, 502, 503):
                 explicit = self._retry_after_seconds(response)
                 delay = explicit
+                streak = int(self._backoff_streak.get(scope, 0) or 0)
                 if delay is None:
                     delay = min(
                         self.backoff_cap,
                         self.backoff_base * (2 ** min(
-                            self._backoff_streak, 6)))
+                            streak, 6)))
                 delay = min(
                     self.backoff_cap, max(0.2, float(delay)))
-                self._backoff_streak = min(
-                    self._backoff_streak + 1, 8)
-                self._backoff_until = max(
-                    self._backoff_until, now + delay)
+                self._backoff_streak[scope] = min(streak + 1, 8)
+                self._backoff_until[scope] = max(
+                    float(self._backoff_until.get(scope, 0.0) or 0.0),
+                    now + delay)
                 return
             if 200 <= status < 400:
-                self._backoff_streak = 0
-                if now >= self._backoff_until:
-                    self._backoff_until = 0.0
+                self._backoff_streak[scope] = 0
+                if now >= float(
+                        self._backoff_until.get(scope, 0.0) or 0.0):
+                    self._backoff_until[scope] = 0.0
 
-    def _send(self, method, path, **kwargs):
+    def _send(self, method, path, request_scope='realtime', **kwargs):
         """Retry fresh-connect failures once; upper layers own longer backoff."""
         last_error = None
+        scope = self._normalize_request_scope(request_scope)
         for attempt in range(self.transport_retry_attempts):
-            self._wait_for_backoff()
+            self._wait_for_backoff(scope)
             try:
                 response = getattr(self.session, method)(
                     self.base_url + path, **kwargs)
-                self._note_response(response)
+                self._note_response(response, scope)
                 return response
             except TRANSPORT_ERRORS as exc:
                 last_error = exc
@@ -331,6 +383,7 @@ class GatewayEngine:
 
     def _post_plan_payload(self, path, payload, label):
         last_error = None
+        request_scope = self._payload_request_scope(payload)
         for attempt in range(2):
             token = self._refresh_token(force=(attempt > 0))
             try:
@@ -339,6 +392,7 @@ class GatewayEngine:
                     headers={'Authorization': 'Bearer ' + token},
                     json=payload,
                     timeout=self.timeout,
+                    request_scope=request_scope,
                 )
             except Exception as exc:
                 raise GatewayError(
@@ -418,6 +472,7 @@ class GatewayEngine:
         self.last_cache_status = ''
         self.last_cache_key = ''
         last_error = None
+        request_scope = self._ticket_request_scope(generation_ticket)
         for attempt in range(2):
             token = self._refresh_token(force=(attempt > 0))
             try:
@@ -426,6 +481,7 @@ class GatewayEngine:
                     headers={'Authorization': 'Bearer ' + token},
                     json=body,
                     timeout=self.timeout,
+                    request_scope=request_scope,
                 )
             except Exception as exc:
                 raise GatewayError(

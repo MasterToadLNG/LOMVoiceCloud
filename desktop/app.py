@@ -37,6 +37,8 @@ import ui_theme
 from gateway_client import (
     FriendInviteError,
     InviteCodeError,
+    UsageTokenError,
+    exchange_access,
     fetch_usage,
     issue_friend_invite,
     verify_connection,
@@ -82,6 +84,9 @@ STEAM_GAME_APP_ID = '1859910'
 QQ_FEEDBACK_GROUP = '432210965'
 MOD_CREDIT_REFRESH_MS = 5000
 MOD_CREDIT_REFRESH_MIN_INTERVAL = 1.0
+MOD_CREDIT_TOKEN_REFRESH_SKEW_SECONDS = 60
+MOD_CREDIT_RETRY_BASE_SECONDS = 30
+MOD_CREDIT_RETRY_MAX_SECONDS = 300
 PAID_PLAN_OFFERS = (
     {
         'tier': 'free',
@@ -419,8 +424,12 @@ class VoiceApp:
         self.available_release = {}
         self.update_token = ''
         self.access_token = ''
+        self._access_token_expires_at = 0.0
         self._mod_credit_refresh_busy = False
         self._mod_credit_last_refresh = 0.0
+        self._mod_credit_failure_streak = 0
+        self._mod_credit_next_refresh_at = 0.0
+        self._mod_credit_needs_reauth = False
         self.update_version = ''
         self.updating = False
         self.use_user_voice_var = tk.BooleanVar(
@@ -2572,6 +2581,15 @@ class VoiceApp:
         token_payload = result[1] if isinstance(result, tuple) else {}
         self.access_token = str(
             (token_payload or {}).get('access_token') or '')
+        try:
+            expires_in = int((token_payload or {}).get('expires_in') or 0)
+        except (TypeError, ValueError):
+            expires_in = 0
+        self._access_token_expires_at = (
+            time.monotonic() + expires_in if expires_in > 0 else 0.0)
+        self._mod_credit_failure_streak = 0
+        self._mod_credit_next_refresh_at = 0.0
+        self._mod_credit_needs_reauth = False
         return result
 
     def _check_product_update(self, base, token):
@@ -2803,8 +2821,10 @@ class VoiceApp:
         if getattr(self, '_mod_credit_refresh_busy', False):
             return False
         token = str(getattr(self, 'access_token', '') or '')
+        needs_reauth = bool(getattr(
+            self, '_mod_credit_needs_reauth', False))
         process = getattr(self, 'process', None)
-        if not token or process is None:
+        if (not token and not needs_reauth) or process is None:
             return False
         try:
             if process.poll() is not None:
@@ -2815,25 +2835,90 @@ class VoiceApp:
         if not base:
             return False
         now = time.monotonic()
+        next_refresh = float(getattr(
+            self, '_mod_credit_next_refresh_at', 0.0) or 0.0)
+        if not force and now < next_refresh:
+            return False
         last = float(getattr(self, '_mod_credit_last_refresh', 0.0) or 0.0)
         if not force and now - last < MOD_CREDIT_REFRESH_MIN_INTERVAL:
             return False
+        expires_at = float(getattr(
+            self, '_access_token_expires_at', 0.0) or 0.0)
+        refresh_first = bool(
+            needs_reauth
+            or not token
+            or (expires_at > 0 and now >= (
+                expires_at - MOD_CREDIT_TOKEN_REFRESH_SKEW_SECONDS)))
+        invite_var = getattr(self, 'invite_var', None)
+        invite_code = (
+            str(invite_var.get() or '').strip()
+            if invite_var is not None else '')
+        client_id = str(getattr(self, 'client_id', '') or '')
         self._mod_credit_refresh_busy = True
         self._mod_credit_last_refresh = now
         threading.Thread(
             target=self._refresh_mod_credits_worker,
-            args=(base, token),
+            args=(
+                base,
+                '' if refresh_first else token,
+                invite_code,
+                client_id,
+            ),
             daemon=True).start()
         return True
 
-    def _refresh_mod_credits_worker(self, base, token):
+    def _schedule_mod_credit_retry(self):
+        streak = min(
+            int(getattr(self, '_mod_credit_failure_streak', 0) or 0) + 1,
+            5)
+        self._mod_credit_failure_streak = streak
+        delay = min(
+            MOD_CREDIT_RETRY_MAX_SECONDS,
+            MOD_CREDIT_RETRY_BASE_SECONDS * (2 ** (streak - 1)))
+        self._mod_credit_next_refresh_at = time.monotonic() + delay
+
+    def _refresh_mod_credits_worker(
+            self, base, token, invite_code='', client_id=''):
+        def exchange_token():
+            payload = exchange_access(
+                base, invite_code,
+                client_id or str(getattr(self, 'client_id', '') or ''),
+                verify=self.gateway_verify)
+            fresh = str((payload or {}).get('access_token') or '')
+            if not fresh:
+                raise InviteCodeError('服务端没有返回 access_token')
+            try:
+                expires_in = int(
+                    (payload or {}).get('expires_in') or 0)
+            except (TypeError, ValueError):
+                expires_in = 0
+            self.access_token = fresh
+            self._access_token_expires_at = (
+                time.monotonic() + expires_in
+                if expires_in > 0 else 0.0)
+            self._mod_credit_needs_reauth = False
+            return fresh
+
         try:
-            usage = fetch_usage(
-                base, token, verify=self.gateway_verify)
+            current_token = str(token or '')
+            if not current_token:
+                current_token = exchange_token()
+            try:
+                usage = fetch_usage(
+                    base, current_token, verify=self.gateway_verify)
+            except UsageTokenError:
+                self._mod_credit_needs_reauth = True
+                current_token = exchange_token()
+                usage = fetch_usage(
+                    base, current_token, verify=self.gateway_verify)
         except Exception:
+            self._mod_credit_needs_reauth = True
+            self._schedule_mod_credit_retry()
             return
         finally:
             self._mod_credit_refresh_busy = False
+        self._mod_credit_failure_streak = 0
+        self._mod_credit_next_refresh_at = 0.0
         try:
             self.root.after(
                 0, lambda payload=usage:
@@ -3020,6 +3105,10 @@ class VoiceApp:
                     self._append_log('[UI] 配音进程已退出，代码=%s' % item[1])
                     self.process = None
                     self.access_token = ''
+                    self._access_token_expires_at = 0.0
+                    self._mod_credit_failure_streak = 0
+                    self._mod_credit_next_refresh_at = 0.0
+                    self._mod_credit_needs_reauth = False
                     self._refresh_maintenance_status()
                     self.start_button.configure(state='normal')
                     self.stop_button.configure(state='disabled')

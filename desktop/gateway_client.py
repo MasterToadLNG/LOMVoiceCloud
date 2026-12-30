@@ -11,12 +11,14 @@ class FriendInviteError(RuntimeError):
     pass
 
 
-def verify_connection(base, invite_code, client_id, verify=True):
-    health = requests.get(base + '/health', timeout=8, verify=verify)
-    health.raise_for_status()
-    service = health.json()
+class UsageTokenError(RuntimeError):
+    pass
+
+
+def exchange_access(base, invite_code, client_id, verify=True):
+    """Exchange public access or an invite code for a fresh access token."""
     token_resp = requests.post(
-        base + '/test/auth/exchange',
+        base.rstrip('/') + '/test/auth/exchange',
         json={
             'invite_code': invite_code,
             'user_name': client_id,
@@ -31,7 +33,18 @@ def verify_connection(base, invite_code, client_id, verify=True):
             pass
         raise InviteCodeError(detail or '服务端拒绝兑换测试 token')
     token_resp.raise_for_status()
-    token_payload = token_resp.json()
+    payload = token_resp.json()
+    if not isinstance(payload, dict) or not payload.get('access_token'):
+        raise InviteCodeError('服务端没有返回 access_token')
+    return payload
+
+
+def verify_connection(base, invite_code, client_id, verify=True):
+    health = requests.get(base + '/health', timeout=8, verify=verify)
+    health.raise_for_status()
+    service = health.json()
+    token_payload = exchange_access(
+        base, invite_code, client_id, verify=verify)
     headers = {
         'Authorization': 'Bearer ' + token_payload['access_token']}
     detailed_health = requests.get(
@@ -56,6 +69,8 @@ def fetch_usage(base, access_token, verify=True):
         base.rstrip('/') + '/test/usage',
         headers={'Authorization': 'Bearer ' + str(access_token or '')},
         timeout=10, verify=verify)
+    if response.status_code in (401, 403):
+        raise UsageTokenError('网关访问令牌已失效')
     response.raise_for_status()
     return response.json()
 
