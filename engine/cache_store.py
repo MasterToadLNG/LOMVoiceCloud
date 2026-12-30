@@ -123,16 +123,12 @@ class CacheStore:
                 self._bump(conn)
         return len(rows)
 
-    def get(self, key, touch=True):
+    def get(self, key):
         with self._connect() as conn:
             row = conn.execute(
                 'SELECT record_json FROM cache WHERE key=?', (key,)).fetchone()
             if not row:
                 return None
-            if touch:
-                conn.execute(
-                    'UPDATE cache SET last_used_at=? WHERE key=?',
-                    (_now(), key))
             return json.loads(row['record_json'])
 
     def put(self, key, record):
